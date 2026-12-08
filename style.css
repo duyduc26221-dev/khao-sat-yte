@@ -35,7 +35,16 @@ html, body {
   z-index: 2;
   background: var(--bg);
 }
+.view {
+  display: none;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+}
 
+.view.active {
+  display: flex;
+}
 .topbar {
   position: sticky;
   top: 0;
