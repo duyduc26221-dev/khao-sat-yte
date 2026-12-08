@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Khảo Sát YT" />
+  <meta name="theme-color" content="#0b5ed7" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>Khảo Sát Thiết Bị Y Tế</title>
+  <link rel="stylesheet" href="./style.css" />
+  <!-- Thư viện chạy offline sau lần tải đầu tiên nhờ Service Worker -->
+  <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <div id="app">
+    <!-- ==================== MÀN HÌNH 1: DANH SÁCH ĐƠN VỊ ==================== -->
+    <section id="view-surveys" class="view active">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1>Khảo Sát Y Tế</h1>
+          <span id="storage-badge" class="badge-sub">Offline Ready</span>
+        </div>
+        <button class="icon-btn" id="btn-open-settings" aria-label="Cài đặt">⚙️</button>
+      </header>
+
+      <main class="content">
+        <div id="survey-list" class="card-list"></div>
+        <div id="survey-empty" class="empty-state hidden">
+          <div class="empty-icon">🏥</div>
+          <h3>Chưa có hồ sơ khảo sát</h3>
+          <p>Bấm nút <strong>+ Tạo hồ sơ mới</strong> để chọn sẵn bộ khoa/phòng cho bệnh viện hoặc bệnh xá.</p>
+        </div>
+      </main>
+
+      <button class="fab" id="btn-new-survey">+ Tạo hồ sơ mới</button>
+    </section>
+
+    <!-- ==================== MÀN HÌNH 2: CHI TIẾT ĐƠN VỊ ==================== -->
+    <section id="view-detail" class="view">
+      <header class="topbar">
+        <button class="icon-btn" id="btn-back-surveys">←</button>
+        <div class="topbar-title">
+          <h2 id="detail-title">Tên đơn vị</h2>
+          <span id="detail-subtitle" class="badge-sub">Ngày khảo sát</span>
+        </div>
+        <button class="btn-header" id="btn-open-export">Xuất ZIP</button>
+      </header>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="rooms">Khoa / Phòng</button>
+        <button class="tab" data-tab="audios">Ghi âm & AI</button>
+        <button class="tab" data-tab="info">Thông tin</button>
+      </nav>
+
+      <main class="content">
+        <!-- Tab 1: Danh sách Khoa/Phòng -->
+        <div id="tab-rooms" class="tab-panel active">
+          <div class="panel-actions">
+            <span id="room-stats" class="muted-text">0 phòng · 0 ảnh</span>
+            <button class="btn-small btn-primary" id="btn-add-room">+ Thêm phòng</button>
+          </div>
+          <div id="room-list" class="room-grid"></div>
+        </div>
+
+        <!-- Tab 2: Ghi âm & AI -->
+        <div id="tab-audios" class="tab-panel">
+          <div class="audio-action-bar">
+            <button class="btn-primary flex-1" id="btn-start-record">🎙️ Ghi âm mới</button>
+            <label class="btn-secondary flex-1 file-btn">
+              📂 Nhập file Ghi âm
+              <input type="file" id="input-import-audio" accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.webm" hidden />
+            </label>
+          </div>
+          <p class="hint-box">
+            Mẹo iPhone: Với cuộc họp dài trên 15 phút hoặc cần tắt màn hình, hãy ghi bằng app <strong>Ghi âm</strong> mặc định của iPhone rồi bấm <strong>Nhập file Ghi âm</strong> vào đây để đánh dấu mốc & phân tích AI.
+          </p>
+          <div id="audio-list" class="card-list"></div>
+          <div id="audio-empty" class="empty-state hidden">
+            <div class="empty-icon">🎙️</div>
+            <p>Chưa có bản ghi âm nào cho đơn vị này.</p>
+          </div>
+        </div>
+
+        <!-- Tab 3: Thông tin đơn vị -->
+        <div id="tab-info" class="tab-panel">
+          <form id="form-edit-info" class="form-card">
+            <label>Tên đơn vị / Bệnh xá / Bệnh viện
+              <input type="text" id="info-name" required />
+            </label>
+            <label>Ngày khảo sát
+              <input type="date" id="info-date" />
+            </label>
+            <div class="form-row">
+              <label>Người phụ trách / Đầu mối
+                <input type="text" id="info-contact-name" placeholder="VD: BS. Nguyễn Văn A" />
+              </label>
+              <label>Số điện thoại
+                <input type="tel" id="info-contact-phone" placeholder="09xx..." />
+              </label>
+            </div>
+            <label>Quy mô (Giường bệnh / Nhân sự / Lưu lượng khám)
+              <input type="text" id="info-scale" placeholder="VD: 30 giường, 12 y bác sĩ" />
+            </label>
+            <label>Ghi chú chung / Hạ tầng / Điện nước
+              <textarea id="info-notes" rows="4" placeholder="Ghi nhận chung về hạ tầng, nguồn điện, kế hoạch 3-5 năm..."></textarea>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn-primary flex-1">Lưu thông tin</button>
+              <button type="button" class="btn-danger" id="btn-delete-survey">Xóa hồ sơ</button>
+            </div>
+          </form>
+        </div>
+      </main>
+    </section>
+
+    <!-- ==================== MÀN HÌNH 3: CHỤP ẢNH TRONG PHÒNG ==================== -->
+    <section id="view-room" class="view">
+      <header class="topbar">
+        <button class="icon-btn" id="btn-back-detail">←</button>
+        <div class="topbar-title">
+          <h2 id="room-view-title">Tên phòng</h2>
+          <span id="room-view-count" class="badge-sub">0 ảnh</span>
+        </div>
+        <button class="icon-btn" id="btn-edit-room-menu" aria-label="Sửa phòng">✏️</button>
+      </header>
+
+      <div class="capture-bar">
+        <label class="btn-primary flex-1 file-btn big-btn">
+          📷 Chụp ảnh mới
+          <input type="file" id="input-camera" accept="image/*" capture="environment" hidden />
+        </label>
+        <label class="btn-secondary file-btn big-btn">
+          🖼️ Thư viện
+          <input type="file" id="input-gallery" accept="image/*" multiple hidden />
+        </label>
+      </div>
+
+      <main class="content">
+        <div id="photo-list" class="photo-list"></div>
+        <div id="photo-empty" class="empty-state hidden">
+          <div class="empty-icon">📷</div>
+          <h3>Phòng chưa có ảnh</h3>
+          <p>Bấm <strong>Chụp ảnh mới</strong> để lưu tự động vào thư mục phòng này, hoặc chọn nhiều ảnh cùng lúc từ Thư viện.</p>
+        </div>
+      </main>
+    </section>
+
+    <!-- ==================== MÀN HÌNH 4: CÀI ĐẶT & AI ==================== -->
+    <section id="view-settings" class="view">
+      <header class="topbar">
+        <button class="icon-btn" id="btn-back-from-settings">←</button>
+        <div class="topbar-title">
+          <h2>Cài đặt & Gemini AI</h2>
+          <span class="badge-sub">Lưu cục bộ trên máy</span>
+        </div>
+      </header>
+
+      <main class="content">
+        <form id="form-settings" class="form-card">
+          <h3>Tích hợp AI phân tích ghi âm (Tùy chọn)</h3>
+          <p class="muted-text">Chỉ dùng 1 API duy nhất. Nếu bỏ trống, toàn bộ tính năng chụp ảnh, chia phòng, ghi âm, bookmark và xuất ZIP/Excel vẫn chạy 100% offline.</p>
+
+          <label>Gemini API Key
+            <input type="password" id="set-api-key" placeholder="AIzaSy..." autocomplete="off" />
+          </label>
+          <label>Mô hình Gemini (Hỗ trợ đọc trực tiếp file âm thanh)
+            <input type="text" id="set-model" value="gemini-2.5-flash" />
+          </label>
+          <label>Từ điển ngữ cảnh thiết bị y tế (giúp AI nghe chuẩn thuật ngữ)
+            <textarea id="set-vocab" rows="5"></textarea>
+          </label>
+          <button type="submit" class="btn-primary full-width">Lưu cài đặt</button>
+        </form>
+
+        <div class="form-card">
+          <h3>Bộ nhớ ngoại tuyến (IndexedDB)</h3>
+          <p id="storage-detail" class="muted-text">Đang kiểm tra dung lượng...</p>
+          <button type="button" class="btn-secondary full-width" id="btn-request-persist">Khóa bộ nhớ chống Safari tự xóa</button>
+        </div>
+      </main>
+    </section>
+
+    <!-- ==================== CÁC MODAL ==================== -->
+
+    <!-- Modal: Tạo hồ sơ khảo sát -->
+    <div id="modal-survey" class="modal hidden">
+      <div class="modal-box">
+        <div class="modal-header">
+          <h3>Tạo hồ sơ khảo sát mới</h3>
+          <button class="icon-btn close-modal">✕</button>
+        </div>
+        <form id="form-new-survey">
+          <label>Tên đơn vị / Bệnh viện / Bệnh xá *
+            <input type="text" id="new-survey-name" required placeholder="VD: Bệnh xá Trung đoàn 48" />
+          </label>
+          <label>Mẫu thư mục Khoa / Phòng tạo sẵn
+            <select id="new-survey-template">
+              <option value="benh_xa">Mẫu Bệnh xá (8 phòng chuẩn)</option>
+              <option value="benh_vien">Mẫu Bệnh viện Đa khoa (14 khoa/phòng)</option>
+              <option value="trong">Trống (Tự thêm sau)</option>
+            </select>
+          </label>
+          <label>Ngày khảo sát
+            <input type="date" id="new-survey-date" />
+          </label>
+          <div class="form-row">
+            <label>Đầu mối liên hệ
+              <input type="text" id="new-survey-contact" placeholder="Tên phụ trách" />
+            </label>
+            <label>SĐT
+              <input type="tel" id="new-survey-phone" placeholder="09xx..." />
+            </label>
+          </div>
+          <label>Quy mô đơn vị
+            <input type="text" id="new-survey-scale" placeholder="VD: 20 giường, 10 quân y" />
+          </label>
+          <button type="submit" class="btn-primary full-width">Tạo hồ sơ & Khoa phòng</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: Thêm / Đổi tên phòng -->
+    <div id="modal-room" class="modal hidden">
+      <div class="modal-box">
+        <div class="modal-header">
+          <h3 id="modal-room-title">Thêm phòng mới</h3>
+          <button class="icon-btn close-modal">✕</button>
+        </div>
+        <form id="form-room">
+          <label>Tên khoa / phòng *
+            <input type="text" id="input-room-name" required placeholder="VD: Phòng Nội soi tiêu hóa" />
+          </label>
+          <div class="form-actions">
+            <button type="submit" class="btn-primary flex-1">Lưu phòng</button>
+            <button type="button" class="btn-danger hidden" id="btn-delete-room">Xóa phòng</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: Chỉnh sửa thông tin ảnh / thiết bị -->
+    <div id="modal-photo" class="modal hidden">
+      <div class="modal-box modal-tall">
+        <div class="modal-header">
+          <h3 id="modal-photo-filename">Chi tiết thiết bị</h3>
+          <button class="icon-btn close-modal">✕</button>
+        </div>
+        <div class="photo-preview-wrap">
+          <img id="modal-photo-img" alt="Ảnh thiết bị" />
+        </div>
+        <form id="form-photo-detail">
+          <label>Tình trạng thiết bị</label>
+          <div class="status-group" id="modal-status-group">
+            <button type="button" class="status-pill" data-status="good">🟢 Đang dùng tốt</button>
+            <button type="button" class="status-pill" data-status="old">🟡 Hỏng / Cũ</button>
+            <button type="button" class="status-pill" data-status="replace">🔴 Cần thay thế</button>
+          </div>
+
+          <label>Tên máy / Hãng / Model
+            <input type="text" id="photo-model" placeholder="Chạm giữ ô này -> Quét văn bản (iOS)" />
+          </label>
+          <label>Số Serial (S/N)
+            <input type="text" id="photo-serial" placeholder="Dùng Quét văn bản của iPhone để đọc tem máy" />
+          </label>
+          <label>Ghi chú hỏng hóc / phụ kiện
+            <textarea id="photo-note" rows="3" placeholder="VD: Hỏng đầu dò convex, thiếu dây điện tim..."></textarea>
+          </label>
+          <div class="form-actions">
+            <button type="submit" class="btn-primary flex-1">Lưu cập nhật</button>
+            <button type="button" class="btn-danger" id="btn-delete-photo">Xóa ảnh</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: Ghi âm trực tiếp + Bookmark -->
+    <div id="modal-recorder" class="modal hidden">
+      <div class="modal-box modal-tall">
+        <div class="modal-header">
+          <h3>Đang ghi âm hiện trường</h3>
+          <span id="wakelock-status" class="badge-live">● REC</span>
+        </div>
+        <div class="recorder-body">
+          <input type="text" id="rec-title" placeholder="Tiêu đề cuộc trao đổi (VD: Họp với Bệnh xá trưởng)" />
+          <div class="rec-timer" id="rec-timer">00:00</div>
+          <p class="muted-text center-text">Giữ màn hình sáng trong lúc ghi âm trên trình duyệt iPhone.</p>
+
+          <div class="bookmark-pad">
+            <p class="pad-label">Chạm nhanh để đánh dấu điểm nóng (Bookmark):</p>
+            <input type="text" id="rec-bm-note" placeholder="Ghi chú ngắn cho mốc sắp bấm (không bắt buộc)..." />
+            <div class="bm-buttons">
+              <button type="button" class="bm-btn bm-buy" data-tag="Đề xuất mua">🛒 Đề xuất mua</button>
+              <button type="button" class="bm-btn bm-state" data-tag="Hiện trạng">📋 Hiện trạng</button>
+              <button type="button" class="bm-btn bm-infra" data-tag="Lưu ý hạ tầng">⚡ Hạ tầng</button>
+            </div>
+          </div>
+
+          <div id="rec-bm-list" class="bm-list"></div>
+        </div>
+        <div class="form-actions">
+          <button type="button" class="btn-danger flex-1" id="btn-stop-record">⏹ Dừng & Lưu bản ghi</button>
+          <button type="button" class="btn-secondary" id="btn-cancel-record">Hủy</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: Chi tiết Ghi âm + Phát lại + AI -->
+    <div id="modal-audio" class="modal hidden">
+      <div class="modal-box modal-tall">
+        <div class="modal-header">
+          <h3 id="audio-detail-title">Chi tiết ghi âm</h3>
+          <button class="icon-btn close-modal">✕</button>
+        </div>
+
+        <audio id="audio-player" controls playsinline class="full-width"></audio>
+
+        <div class="bookmark-pad compact">
+          <p class="pad-label">Thêm mốc tại thời điểm đang nghe:</p>
+          <input type="text" id="play-bm-note" placeholder="Ghi chú mốc (VD: Bác sĩ xin máy siêu âm 4D)..." />
+          <div class="bm-buttons">
+            <button type="button" class="bm-btn bm-buy" data-play-tag="Đề xuất mua">🛒 Đề xuất mua</button>
+            <button type="button" class="bm-btn bm-state" data-play-tag="Hiện trạng">📋 Hiện trạng</button>
+            <button type="button" class="bm-btn bm-infra" data-play-tag="Lưu ý hạ tầng">⚡ Hạ tầng</button>
+          </div>
+        </div>
+
+        <div id="audio-bm-list" class="bm-list"></div>
+
+        <div class="ai-section">
+          <div class="ai-header">
+            <h4>Phân tích & Gỡ băng AI</h4>
+            <button type="button" class="btn-primary btn-small" id="btn-run-ai">✨ Phân tích Gemini AI</button>
+          </div>
+          <div id="ai-status" class="muted-text hidden"></div>
+          <div id="ai-output" class="ai-output"></div>
+        </div>
+
+        <div class="form-actions" style="margin-top: 12px;">
+          <button type="button" class="btn-danger full-width" id="btn-delete-audio">Xóa bản ghi âm này</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: Xuất dữ liệu ZIP -->
+    <div id="modal-export" class="modal hidden">
+      <div class="modal-box">
+        <div class="modal-header">
+          <h3>Xuất hồ sơ về máy tính</h3>
+          <button class="icon-btn close-modal">✕</button>
+        </div>
+        <p class="muted-text">
+          Gói <strong>.ZIP</strong> sẽ tự động chia sẵn cây thư mục từng khoa/phòng, ảnh đã đổi tên, file ghi âm, bảng <strong>Excel (.xlsx)</strong> tổng hợp thiết bị + đề xuất và báo cáo <strong>Markdown (.md)</strong>.
+        </p>
+        <div id="export-progress" class="progress-text hidden">Đang đóng gói dữ liệu...</div>
+        <div class="export-actions">
+          <button type="button" class="btn-primary full-width" id="btn-export-download">⬇️ Tải file .ZIP về iPhone</button>
+          <button type="button" class="btn-secondary full-width" id="btn-export-share">📤 Chia sẻ ngay (AirDrop / Zalo / Tệp)</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast thông báo -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "name": "Khảo Sát Thiết Bị Y Tế",
+  "short_name": "Khảo Sát YT",
+  "description": "Ghi chép, chụp ảnh phân khoa phòng và phân tích ghi âm khảo sát thiết bị y tế",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f6f9",
+  "theme_color": "#0b5ed7",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%230b5ed7'/%3E%3Cpath d='M216 116h80v100h100v80H296v100h-80V296H116v-80h100z' fill='%23ffffff'/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
