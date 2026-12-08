@@ -1,4 +1,4 @@
-const CACHE_NAME = 'med-survey-pwa-v1';
+const CACHE_NAME = 'med-survey-pwa-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -26,7 +26,6 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Không cache các request POST/PUT (như gọi Gemini API)
   if (event.request.method !== 'GET') return;
   if (event.request.url.includes('generativelanguage.googleapis.com')) return;
 
