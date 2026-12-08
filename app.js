@@ -1721,6 +1721,29 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
   }
 
   window.addEventListener('DOMContentLoaded', async () => {
+    function fixIosTopBlur() {
+  const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
+  if (!isStandalone || document.getElementById('ios-top-blur-fix')) return;
+  const strip = document.createElement('div');
+  strip.id = 'ios-top-blur-fix';
+  strip.style.cssText = 'position:fixed;left:0;right:0;top:5px;height:30px;background:#ffffff;z-index:1;pointer-events:none;';
+  document.body.appendChild(strip);
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      strip.style.top = '4px';
+    });
+  });
+}
+
+window.addEventListener('DOMContentLoaded', async () => {
+  fixIosTopBlur();
+  await openDB();
+  bindEvents();
+  await renderSurveys();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('SW error:', err));
+  }
+});
     await openDB();
     bindEvents();
     await renderSurveys();
