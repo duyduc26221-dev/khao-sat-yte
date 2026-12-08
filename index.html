@@ -58,10 +58,9 @@
       <main class="content">
         <!-- Tab 1: Danh sách Khoa/Phòng -->
         <div id="tab-rooms" class="tab-panel active">
-          <!-- Thanh tiến độ & Lọc nhanh -->
           <div class="progress-card">
             <div class="progress-top">
-              <span id="room-stats" class="progress-label">0/0 phòng đã xong · 0 ảnh</span>
+              <span id="room-stats" class="progress-label">0/0 phòng xong · 0 máy</span>
               <button class="btn-small btn-primary" id="btn-add-room">+ Thêm phòng</button>
             </div>
             <div class="progress-bar-bg">
@@ -75,7 +74,6 @@
             </div>
           </div>
 
-          <input type="file" id="input-quick-camera" accept="image/*" capture="environment" hidden />
           <div id="room-list" class="room-grid"></div>
         </div>
 
@@ -89,7 +87,7 @@
             </label>
           </div>
           <p class="hint-box">
-            Mẹo iPhone: Với cuộc họp dài trên 15 phút hoặc cần tắt màn hình, hãy ghi bằng app <strong>Ghi âm</strong> mặc định của iPhone rồi bấm <strong>Nhập file Ghi âm</strong> vào đây để đánh dấu mốc & phân tích AI.
+            Mẹo iPhone: Với cuộc họp dài hoặc cần tắt màn hình, hãy ghi bằng app <strong>Ghi âm</strong> mặc định rồi bấm <strong>Nhập file Ghi âm</strong> vào đây để đánh dấu mốc & phân tích AI.
           </p>
           <div id="audio-list" class="card-list"></div>
           <div id="audio-empty" class="empty-state hidden">
@@ -130,53 +128,33 @@
       </main>
     </section>
 
-    <!-- ==================== MÀN HÌNH 3: CHỤP ẢNH TRONG PHÒNG ==================== -->
+    <!-- ==================== MÀN HÌNH 3: DANH SÁCH THƯ MỤC MÁY TRONG PHÒNG ==================== -->
     <section id="view-room" class="view">
       <header class="topbar">
         <button class="icon-btn" id="btn-back-detail">←</button>
         <div class="topbar-title">
           <h2 id="room-view-title">Tên phòng</h2>
-          <span id="room-view-count" class="badge-sub">0 ảnh</span>
+          <span id="room-view-count" class="badge-sub">0 máy · 0 ảnh</span>
         </div>
-        <button class="btn-header-toggle" id="btn-toggle-room-done" title="Đánh dấu xong phòng">✓ Xong</button>
+        <button class="btn-header-toggle" id="btn-toggle-room-done">✓ Xong</button>
         <button class="icon-btn" id="btn-edit-room-menu" aria-label="Sửa phòng">✏️</button>
       </header>
 
-      <!-- Thanh chụp ảnh chính -->
+      <!-- Thanh thêm máy mới / Chụp tem AI tự tạo thư mục -->
       <div class="capture-bar">
-        <label class="btn-primary flex-1 file-btn big-btn">
-          📷 Chụp ảnh mới
-          <input type="file" id="input-camera" accept="image/*" capture="environment" hidden />
+        <label class="btn-ai-primary flex-1 file-btn big-btn">
+          ✨ Chụp tem -> Tự tạo máy
+          <input type="file" id="input-ai-quick-device" accept="image/*" capture="environment" hidden />
         </label>
-        <label class="btn-secondary file-btn big-btn">
-          🖼️ Thư viện
-          <input type="file" id="input-gallery" accept="image/*" multiple hidden />
-        </label>
+        <button type="button" class="btn-primary big-btn" id="btn-add-device">+ Thêm máy</button>
       </div>
 
       <main class="content">
-        <!-- Bảng Tự động điền tên máy (Auto-fill) -->
-        <div class="auto-panel">
-          <div class="auto-panel-head">
-            <span class="auto-title">⚡ Tự động gắn tên cho ảnh sắp chụp</span>
-            <button type="button" class="link-btn" id="btn-clear-active-device">Xóa chọn</button>
-          </div>
-          <div class="input-with-mic">
-            <input type="text" id="active-device-input" placeholder="Chọn gợi ý dưới hoặc nhập/nói tên máy..." />
-            <button type="button" class="mic-btn" id="btn-mic-active-device" title="Nói tên máy">🎙️</button>
-          </div>
-          <div id="device-chips" class="chip-scroll"></div>
-          <div class="default-status-row">
-            <span class="muted-inline">Mặc định:</span>
-            <button type="button" class="q-status active-good" data-def-st="good">🟢 Tốt</button>
-            <button type="button" class="q-status" data-def-st="old">🟡 Hỏng/Cũ</button>
-            <button type="button" class="q-status" data-def-st="replace">🔴 Cần thay</button>
-          </div>
-        </div>
+        <div id="room-ai-loading" class="progress-text hidden">✨ AI đang đọc tem máy để tự tạo thư mục...</div>
 
-        <!-- Checklist Hạ tầng phòng (Thu gọn / Mở rộng) -->
+        <!-- Checklist Hạ tầng phòng -->
         <details class="infra-panel" id="room-infra-panel">
-          <summary>⚡ Hạ tầng & Hiện trạng phòng <span id="infra-badge" class="pill-count">0 mục</span></summary>
+          <summary>⚡ Hạ tầng & Hiện trạng phòng <span id="infra-badge" class="pill-count">0/5 đạt</span></summary>
           <div class="infra-body">
             <div class="infra-checks" id="infra-checks">
               <button type="button" class="infra-chip" data-infra="dien">⚡ Điện ổn định</button>
@@ -192,23 +170,69 @@
           </div>
         </details>
 
-        <!-- Thanh công cụ AI hàng loạt -->
-        <div class="room-tools-row" id="room-ai-bar">
-          <span class="muted-text" style="margin:0;">Ảnh đã chụp trong phòng:</span>
-          <button type="button" class="btn-ai-small" id="btn-batch-ai-photos">✨ AI tự đọc tên/tem tất cả</button>
-        </div>
-        <div id="batch-ai-status" class="progress-text hidden"></div>
+        <!-- Input ẩn dùng để chụp nhanh trực tiếp vào 1 thư mục máy -->
+        <input type="file" id="input-quick-device-cam" accept="image/*" capture="environment" hidden />
 
-        <div id="photo-list" class="photo-list"></div>
-        <div id="photo-empty" class="empty-state hidden">
-          <div class="empty-icon">📷</div>
-          <h3>Phòng chưa có ảnh</h3>
-          <p>Chọn nhanh tên máy ở thanh <strong>Tự động gắn tên</strong> phía trên rồi bấm <strong>Chụp ảnh mới</strong> để app tự điền tên & đổi tên file.</p>
+        <div class="section-label">Thư mục thiết bị trong phòng:</div>
+        <div id="device-list" class="card-list"></div>
+
+        <div id="device-empty" class="empty-state hidden">
+          <div class="empty-icon">🩺</div>
+          <h3>Phòng chưa có thiết bị nào</h3>
+          <p>Bấm <strong>✨ Chụp tem -> Tự tạo máy</strong> để AI tự nhận diện tên máy & mở thư mục, hoặc bấm <strong>+ Thêm máy</strong> để chọn từ gợi ý.</p>
+        </div>
+
+        <!-- Ảnh cũ chưa gom vào thư mục máy (nếu có từ bản cũ) -->
+        <div id="legacy-photos-wrap" class="hidden" style="margin-top:18px;">
+          <div class="section-label">Ảnh lẻ (từ phiên bản trước):</div>
+          <div id="legacy-photo-list" class="photo-list"></div>
         </div>
       </main>
     </section>
 
-    <!-- ==================== MÀN HÌNH 4: CÀI ĐẶT & AI ==================== -->
+    <!-- ==================== MÀN HÌNH 4: THƯ MỤC ẢNH CỦA 1 MÁY ==================== -->
+    <section id="view-device" class="view">
+      <header class="topbar">
+        <button class="icon-btn" id="btn-back-room">←</button>
+        <div class="topbar-title">
+          <h2 id="device-view-title">Tên thiết bị</h2>
+          <span id="device-view-sub" class="badge-sub">0 ảnh</span>
+        </div>
+        <button class="icon-btn" id="btn-edit-device-menu" aria-label="Sửa thông tin máy">✏️</button>
+      </header>
+
+      <div class="capture-bar">
+        <label class="btn-primary flex-1 file-btn big-btn">
+          📷 Chụp ảnh máy này
+          <input type="file" id="input-device-camera" accept="image/*" capture="environment" hidden />
+        </label>
+        <label class="btn-secondary file-btn big-btn">
+          🖼️ Thư viện
+          <input type="file" id="input-device-gallery" accept="image/*" multiple hidden />
+        </label>
+      </div>
+
+      <main class="content">
+        <!-- Thẻ thông tin nhanh của máy -->
+        <div class="device-summary-card">
+          <div class="quick-status-row" id="device-view-status-row">
+            <button type="button" class="q-status" data-dev-st="good">🟢 Đang dùng tốt</button>
+            <button type="button" class="q-status" data-dev-st="old">🟡 Hỏng / Cũ</button>
+            <button type="button" class="q-status" data-dev-st="replace">🔴 Cần thay thế</button>
+          </div>
+          <div id="device-view-meta" class="device-meta-lines"></div>
+        </div>
+
+        <div id="photo-list" class="photo-list"></div>
+        <div id="photo-empty" class="empty-state hidden">
+          <div class="empty-icon">📷</div>
+          <h3>Chưa có ảnh cho máy này</h3>
+          <p>Bấm <strong>📷 Chụp ảnh máy này</strong> để chụp nhiều góc (tổng thể, màn hình, tem máy...). Bạn có thể bấm <strong>✨ AI đọc tem</strong> trên ảnh bất kỳ để tự cập nhật tên thư mục máy.</p>
+        </div>
+      </main>
+    </section>
+
+    <!-- ==================== MÀN HÌNH 5: CÀI ĐẶT & AI ==================== -->
     <section id="view-settings" class="view">
       <header class="topbar">
         <button class="icon-btn" id="btn-back-from-settings">←</button>
@@ -220,16 +244,16 @@
 
       <main class="content">
         <form id="form-settings" class="form-card">
-          <h3>Tích hợp AI (Dùng chung cho Ghi âm & Đọc ảnh tem máy)</h3>
-          <p class="muted-text">Chỉ dùng 1 API duy nhất. Nếu bỏ trống, toàn bộ tính năng chụp ảnh, gợi ý thiết bị, nói thành chữ, checklist hạ tầng và xuất ZIP/Excel vẫn chạy 100% offline.</p>
+          <h3>Tích hợp AI (Ghi âm, Đọc biển phòng & Đọc tem máy)</h3>
+          <p class="muted-text">Chỉ dùng 1 Gemini API Key duy nhất. Nếu bỏ trống, app vẫn chụp ảnh phân thư mục, gợi ý máy, nói thành chữ và xuất ZIP/Excel 100% offline.</p>
 
           <label>Gemini API Key
             <input type="password" id="set-api-key" placeholder="AIzaSy..." autocomplete="off" />
           </label>
-          <label>Mô hình Gemini (Hỗ trợ đọc cả âm thanh và ảnh tem máy)
+          <label>Mô hình Gemini
             <input type="text" id="set-model" value="gemini-2.5-flash" />
           </label>
-          <label>Từ điển ngữ cảnh thiết bị y tế (giúp AI nghe & đọc chuẩn thuật ngữ)
+          <label>Từ điển ngữ cảnh thiết bị y tế
             <textarea id="set-vocab" rows="5"></textarea>
           </label>
           <button type="submit" class="btn-primary full-width">Lưu cài đặt</button>
@@ -282,16 +306,26 @@
       </div>
     </div>
 
-    <!-- Modal: Thêm / Đổi tên phòng -->
+    <!-- Modal: Thêm / Sửa phòng (Có AI chụp biển phòng) -->
     <div id="modal-room" class="modal hidden">
       <div class="modal-box">
         <div class="modal-header">
-          <h3 id="modal-room-title">Thêm phòng mới</h3>
+          <h3 id="modal-room-title">Thêm khoa / phòng mới</h3>
           <button class="icon-btn close-modal">✕</button>
         </div>
+
+        <label class="btn-ai-full file-btn" id="lbl-ai-room-sign">
+          📷 Chụp biển cửa phòng -> AI tự điền tên
+          <input type="file" id="input-ai-room-sign" accept="image/*" capture="environment" hidden />
+        </label>
+        <div id="ai-room-sign-status" class="progress-text hidden">✨ AI đang đọc biển tên phòng...</div>
+
         <form id="form-room">
           <label>Tên khoa / phòng *
-            <input type="text" id="input-room-name" required placeholder="VD: Phòng Nội soi tiêu hóa" />
+            <div class="input-with-mic">
+              <input type="text" id="input-room-name" required placeholder="VD: Phòng Nội soi tiêu hóa" />
+              <button type="button" class="mic-btn" id="btn-mic-room-name">🎙️</button>
+            </div>
           </label>
           <div class="form-actions">
             <button type="submit" class="btn-primary flex-1">Lưu phòng</button>
@@ -301,44 +335,81 @@
       </div>
     </div>
 
-    <!-- Modal: Chỉnh sửa thông tin ảnh / thiết bị -->
+    <!-- Modal: Thêm / Sửa Thư mục Máy (Có AI chụp tem/model) -->
+    <div id="modal-device" class="modal hidden">
+      <div class="modal-box modal-tall">
+        <div class="modal-header">
+          <h3 id="modal-device-title">Thêm thư mục máy mới</h3>
+          <button class="icon-btn close-modal">✕</button>
+        </div>
+
+        <label class="btn-ai-full file-btn" id="lbl-ai-device-tag">
+          📷 Chụp tem / Model máy -> AI tự đặt tên thư mục
+          <input type="file" id="input-ai-device-tag" accept="image/*" capture="environment" hidden />
+        </label>
+        <div id="ai-device-tag-status" class="progress-text hidden">✨ AI đang đọc tên máy, Model & Serial...</div>
+
+        <div id="modal-device-chips-wrap">
+          <div class="muted-inline" style="margin-bottom:4px;">Hoặc chọn nhanh gợi ý theo phòng:</div>
+          <div id="modal-device-chips" class="chip-scroll"></div>
+        </div>
+
+        <form id="form-device">
+          <label>Tên thư mục máy / Hãng / Model *
+            <div class="input-with-mic">
+              <input type="text" id="dev-name" required placeholder="VD: Máy siêu âm GE Logiq P8" />
+              <button type="button" class="mic-btn" id="btn-mic-dev-name">🎙️</button>
+            </div>
+          </label>
+
+          <label>Tình trạng thiết bị</label>
+          <div class="status-group" id="dev-status-group">
+            <button type="button" class="status-pill selected" data-status="good">🟢 Đang dùng tốt</button>
+            <button type="button" class="status-pill" data-status="old">🟡 Hỏng / Cũ</button>
+            <button type="button" class="status-pill" data-status="replace">🔴 Cần thay thế</button>
+          </div>
+
+          <label>Số Serial (S/N)
+            <input type="text" id="dev-serial" placeholder="AI tự điền hoặc chạm giữ -> Quét văn bản" />
+          </label>
+
+          <label>Ghi chú hỏng hóc / phụ kiện / năm SX
+            <div class="input-with-mic">
+              <textarea id="dev-note" rows="3" placeholder="VD: Sản xuất 2018, hỏng đầu dò convex..."></textarea>
+              <button type="button" class="mic-btn" id="btn-mic-dev-note">🎙️</button>
+            </div>
+          </label>
+
+          <div class="form-actions">
+            <button type="submit" class="btn-primary flex-1">Lưu thư mục máy</button>
+            <button type="button" class="btn-danger hidden" id="btn-delete-device">Xóa máy</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: Xem chi tiết 1 ảnh -->
     <div id="modal-photo" class="modal hidden">
       <div class="modal-box modal-tall">
         <div class="modal-header">
-          <h3 id="modal-photo-filename">Chi tiết thiết bị</h3>
+          <h3 id="modal-photo-filename">Chi tiết ảnh</h3>
           <button class="icon-btn close-modal">✕</button>
         </div>
         <div class="photo-preview-wrap">
           <img id="modal-photo-img" alt="Ảnh thiết bị" />
         </div>
 
-        <button type="button" class="btn-ai-full" id="btn-ai-scan-single">✨ AI tự đọc tên máy, Model & Serial từ ảnh này</button>
+        <button type="button" class="btn-ai-full" id="btn-ai-scan-single">✨ AI đọc tem ảnh này & cập nhật tên thư mục máy</button>
 
         <form id="form-photo-detail">
-          <label>Tình trạng thiết bị</label>
-          <div class="status-group" id="modal-status-group">
-            <button type="button" class="status-pill" data-status="good">🟢 Đang dùng tốt</button>
-            <button type="button" class="status-pill" data-status="old">🟡 Hỏng / Cũ</button>
-            <button type="button" class="status-pill" data-status="replace">🔴 Cần thay thế</button>
-          </div>
-
-          <label>Tên máy / Hãng / Model
+          <label>Ghi chú riêng cho ảnh này (VD: ảnh tem máy, ảnh đầu dò...)
             <div class="input-with-mic">
-              <input type="text" id="photo-model" placeholder="Nhập, nói hoặc chạm giữ -> Quét văn bản" />
-              <button type="button" class="mic-btn" id="btn-mic-photo-model">🎙️</button>
-            </div>
-          </label>
-          <label>Số Serial (S/N)
-            <input type="text" id="photo-serial" placeholder="Dùng AI đọc tem hoặc Quét văn bản iOS" />
-          </label>
-          <label>Ghi chú hỏng hóc / phụ kiện
-            <div class="input-with-mic">
-              <textarea id="photo-note" rows="3" placeholder="VD: Hỏng đầu dò convex, thiếu dây điện tim..."></textarea>
+              <textarea id="photo-note" rows="2" placeholder="Ghi chú riêng góc chụp..."></textarea>
               <button type="button" class="mic-btn" id="btn-mic-photo-note">🎙️</button>
             </div>
           </label>
           <div class="form-actions">
-            <button type="submit" class="btn-primary flex-1">Lưu cập nhật</button>
+            <button type="submit" class="btn-primary flex-1">Lưu ghi chú ảnh</button>
             <button type="button" class="btn-danger" id="btn-delete-photo">Xóa ảnh</button>
           </div>
         </form>
@@ -359,7 +430,7 @@
 
           <div class="bookmark-pad">
             <p class="pad-label">Chạm nhanh để đánh dấu điểm nóng (Bookmark):</p>
-            <input type="text" id="rec-bm-note" placeholder="Ghi chú ngắn cho mốc sắp bấm (không bắt buộc)..." />
+            <input type="text" id="rec-bm-note" placeholder="Ghi chú ngắn cho mốc sắp bấm..." />
             <div class="bm-buttons">
               <button type="button" class="bm-btn bm-buy" data-tag="Đề xuất mua">🛒 Đề xuất mua</button>
               <button type="button" class="bm-btn bm-state" data-tag="Hiện trạng">📋 Hiện trạng</button>
@@ -388,7 +459,7 @@
 
         <div class="bookmark-pad compact">
           <p class="pad-label">Thêm mốc tại thời điểm đang nghe:</p>
-          <input type="text" id="play-bm-note" placeholder="Ghi chú mốc (VD: Bác sĩ xin máy siêu âm 4D)..." />
+          <input type="text" id="play-bm-note" placeholder="Ghi chú mốc..." />
           <div class="bm-buttons">
             <button type="button" class="bm-btn bm-buy" data-play-tag="Đề xuất mua">🛒 Đề xuất mua</button>
             <button type="button" class="bm-btn bm-state" data-play-tag="Hiện trạng">📋 Hiện trạng</button>
@@ -421,7 +492,7 @@
           <button class="icon-btn close-modal">✕</button>
         </div>
         <p class="muted-text">
-          Gói <strong>.ZIP</strong> tự động chia sẵn thư mục từng khoa/phòng, ảnh đã đổi tên, file ghi âm, bảng <strong>Excel (.xlsx) 5 sheet</strong> (gồm cả Hạ tầng khoa phòng) và báo cáo <strong>Markdown (.md)</strong>.
+          Gói <strong>.ZIP</strong> tự động tạo sẵn cây thư mục: <code>Khoa_Phong / Ten_May / anh.jpg</code>, kèm file ghi âm, bảng <strong>Excel 5 sheet</strong> và báo cáo <strong>Markdown</strong>.
         </p>
         <div id="export-progress" class="progress-text hidden">Đang đóng gói dữ liệu...</div>
         <div class="export-actions">
