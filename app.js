@@ -166,12 +166,12 @@
 
   function sanitizeFileName(name) {
     return String(name || 'KhongTen')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/đ/g, 'd')
-      .replace(/Đ/g, 'D')
-      .replace(/[^a-zA-Z0-9_-]+/g, '_')
-      .replace(/^_+|_+$/g, '') || 'Item';
+      .normalize('NFC')
+      .replace(/[\\/:*?"<>|]+/g, ' - ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/\.+$/g, '')
+      .slice(0, 80) || 'Muc';
   }
 
   function formatTime(sec) {
