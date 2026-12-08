@@ -94,7 +94,6 @@
     editingRoomId: null,
     currentAudioId: null,
     objectUrls: [],
-    // Recorder
     mediaRecorder: null,
     audioStream: null,
     recChunks: [],
@@ -103,6 +102,19 @@
     recBookmarks: [],
     wakeLock: null
   };
+
+  // Cache URL ảnh theo ID để Safari không làm mất ảnh khi bấm đổi trạng thái
+  const photoUrlCache = new Map();
+
+  function getPhotoUrl(photo) {
+    if (!photo || !photo.blob) return '';
+    if (photoUrlCache.has(photo.id)) {
+      return photoUrlCache.get(photo.id);
+    }
+    const url = URL.createObjectURL(photo.blob);
+    photoUrlCache.set(photo.id, url);
+    return url;
+  }
 
   // ==================== TIỆN ÍCH ====================
   const $ = (id) => document.getElementById(id);
@@ -157,8 +169,7 @@
   }
 
   function clearTrackedUrls() {
-    state.objectUrls.forEach((u) => URL.revokeObjectURL(u));
-    state.objectUrls = [];
+    // Giữ nguyên để Safari không bị hủy nguồn ảnh của thẻ img
   }
 
   function switchView(viewId) {
@@ -169,9 +180,11 @@
   function openModal(id) { $(id).classList.remove('hidden'); }
   function closeModal(id) { $(id).classList.add('hidden'); }
 
-  // Nén ảnh tối ưu dung lượng trên iPhone (giữ tối đa 1600px, JPEG 0.82, KHÔNG đóng dấu)
   function compressImage(file, maxDim = 1600, quality = 0.82) {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve) => {
+      if (!file || !file.type || !file.type.startsWith('image/')) {
+        return resolve(file);
+      }
       const img = new Image();
       const url = URL.createObjectURL(file);
       img.onload = () => {
@@ -188,14 +201,14 @@
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, width, height);
         canvas.toBlob(
-          (blob) => (blob ? resolve(blob) : reject(new Error('Không nén được ảnh'))),
+          (blob) => resolve(blob || file),
           'image/jpeg',
           quality
         );
       };
-      img.onerror = (err) => {
+      img.onerror = () => {
         URL.revokeObjectURL(url);
-        reject(err);
+        resolve(file);
       };
       img.src = url;
     });
@@ -258,7 +271,6 @@
     $('detail-title').textContent = sv.name;
     $('detail-subtitle').textContent = `Ngày ${sv.date || todayStr()}${sv.contactName ? ' · ' + sv.contactName : ''}`;
 
-    // Đổ dữ liệu Tab Thông tin
     $('info-name').value = sv.name || '';
     $('info-date').value = sv.date || todayStr();
     $('info-contact-name').value = sv.contactName || '';
@@ -311,7 +323,6 @@
   }
 
   async function renderRoomPhotos() {
-    clearTrackedUrls();
     const photos = (await dbGetByIndex('photos', 'roomId', state.currentRoomId))
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
@@ -326,11 +337,11 @@
     $('photo-empty').classList.add('hidden');
 
     photos.forEach((ph) => {
-      const thumbUrl = trackUrl(ph.blob);
+      const thumbUrl = getPhotoUrl(ph);
       const card = document.createElement('div');
       card.className = 'photo-card';
       card.innerHTML = `
-        <img class="photo-thumb" src="${thumbUrl}" alt="Ảnh thiết bị" />
+        <img class="photo-thumb" src="${thumbUrl}" alt="Ảnh thiết bị" loading="lazy" />
         <div class="photo-info">
           <div class="photo-fname">${escapeHtml(ph.fileName)}</div>
           <div class="photo-model">${escapeHtml(ph.model || 'Chạm để nhập tên máy / tem')}</div>
@@ -344,18 +355,19 @@
         </div>
       `;
 
-      // Chạm vào ảnh hoặc tên máy để mở chi tiết
       card.querySelector('.photo-thumb').onclick = () => openPhotoModal(ph.id);
       card.querySelector('.photo-model').onclick = () => openPhotoModal(ph.id);
       card.querySelector('.photo-fname').onclick = () => openPhotoModal(ph.id);
 
-      // Bấm gắn trạng thái nhanh 1 chạm
+      // Cập nhật trạng thái tại chỗ, không load lại thẻ img
       card.querySelectorAll('.q-status').forEach((btn) => {
         btn.onclick = async (e) => {
           e.stopPropagation();
           ph.status = btn.dataset.st;
           await dbPut('photos', ph);
-          renderRoomPhotos();
+          card.querySelectorAll('.q-status').forEach((b) => {
+            b.className = `q-status ${b.dataset.st === ph.status ? 'active-' + ph.status : ''}`;
+          });
         };
       });
 
@@ -404,7 +416,7 @@
     state.editingPhotoId = photoId;
 
     $('modal-photo-filename').textContent = ph.fileName;
-    $('modal-photo-img').src = trackUrl(ph.blob);
+    $('modal-photo-img').src = getPhotoUrl(ph);
     $('photo-model').value = ph.model || '';
     $('photo-serial').value = ph.serial || '';
     $('photo-note').value = ph.note || '';
@@ -468,7 +480,7 @@
 
   async function startRecording() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showToast('Trình duyệt không hỗ trợ ghi âm trực tiếp (cần chạy trên HTTPS).');
+      showToast('Trình duyệt không hỗ trợ ghi âm trực tiếp.');
       return;
     }
     try {
@@ -477,7 +489,6 @@
       state.recChunks = [];
       state.recBookmarks = [];
 
-      // Ưu tiên audio/mp4 cho iOS Safari
       let options = {};
       if (MediaRecorder.isTypeSupported('audio/mp4')) {
         options.mimeType = 'audio/mp4';
@@ -690,7 +701,7 @@
     `;
   }
 
-  // ==================== GEMINI AI API (1 API DUY NHẤT) ====================
+  // ==================== GEMINI AI API ====================
   function getSettings() {
     return {
       apiKey: localStorage.getItem('med_gemini_key') || '',
@@ -712,7 +723,6 @@
   }
 
   async function uploadToGeminiFilesAPI(blob, mimeType, apiKey, displayName) {
-    // Khởi tạo phiên upload resumable cho file lớn (>12MB)
     const startRes = await fetch(
       `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
       {
@@ -743,7 +753,6 @@
     const fileInfo = await upRes.json();
     let fileObj = fileInfo.file;
 
-    // Chờ file chuyển sang trạng thái ACTIVE
     for (let i = 0; i < 20 && fileObj.state === 'PROCESSING'; i++) {
       await new Promise((r) => setTimeout(r, 2000));
       const checkRes = await fetch(
@@ -757,7 +766,7 @@
   async function runGeminiAnalysis() {
     const { apiKey, model, vocab } = getSettings();
     if (!apiKey) {
-      showToast('Vui lòng nhập Gemini API Key trong mục Cài đặt ⚙️ trước.');
+      showToast('Vui lòng nhập Gemini API Key trong Cài đặt ⚙️');
       return;
     }
 
@@ -774,11 +783,11 @@
       let audioPart;
 
       if (au.blob.size <= 12 * 1024 * 1024) {
-        statusEl.textContent = 'Đang mã hóa và gửi âm thanh tới Gemini...';
+        statusEl.textContent = 'Đang gửi âm thanh tới Gemini...';
         const base64Data = await blobToBase64(au.blob);
         audioPart = { inline_data: { mime_type: mimeType, data: base64Data } };
       } else {
-        statusEl.textContent = 'File lớn (>12MB), đang tải lên Gemini Files API...';
+        statusEl.textContent = 'Đang tải file lớn lên Gemini Files API...';
         const fileUri = await uploadToGeminiFilesAPI(au.blob, mimeType, apiKey, au.title);
         audioPart = { file_data: { mime_type: mimeType, file_uri: fileUri } };
       }
@@ -786,7 +795,7 @@
       statusEl.textContent = 'AI đang gỡ băng và lọc danh mục thiết bị y tế...';
 
       const bmText = (au.bookmarks || []).length
-        ? '\nCác mốc thời gian người khảo sát đã đánh dấu quan trọng:\n' +
+        ? '\nCác mốc thời gian quan trọng đã đánh dấu:\n' +
           au.bookmarks.map((b) => `- [${formatTime(b.time)}] ${b.tag}: ${b.note || ''}`).join('\n')
         : '';
 
@@ -849,7 +858,7 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       await dbPut('audios', au);
       renderAiOutput(parsed);
       renderAudios();
-      statusEl.textContent = 'Hoàn tất phân tích AI và đã lưu offline!';
+      statusEl.textContent = 'Hoàn tất phân tích AI!';
       showToast('Đã phân tích & lưu kết quả AI!');
     } catch (err) {
       statusEl.textContent = 'Lỗi: ' + err.message;
@@ -859,10 +868,10 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
     }
   }
 
-  // ==================== XUẤT ZIP + EXCEL + MARKDOWN (100% OFFLINE) ====================
+  // ==================== XUẤT ZIP + EXCEL + MARKDOWN ====================
   async function buildExportZipBlob() {
     if (typeof JSZip === 'undefined' || typeof XLSX === 'undefined') {
-      throw new Error('Thư viện xuất file chưa sẵn sàng. Hãy mở app 1 lần khi có mạng để lưu cache.');
+      throw new Error('Thư viện xuất file chưa sẵn sàng.');
     }
 
     const sv = state.currentSurvey;
@@ -873,7 +882,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
     const safeUnit = sanitizeFileName(sv.name);
     const root = zip.folder(`${safeUnit}_${sv.date || todayStr()}`);
 
-    // 1. Đóng gói ảnh đúng từng thư mục khoa/phòng
     const photoFolder = root.folder('Anh_KhoaPhong');
     const equipRows = [];
 
@@ -897,7 +905,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       }
     }
 
-    // 2. Đóng gói file Ghi âm & tổng hợp nội dung AI / Bookmark
     const audioFolder = root.folder('GhiAm');
     const proposalRows = [];
     const audioSummaryRows = [];
@@ -924,7 +931,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
         .map((b) => `[${formatTime(b.time)}] (${b.tag}) ${b.note || ''}`)
         .join('\n');
 
-      // Đưa các bookmark "Đề xuất mua" vào bảng đề xuất
       (au.bookmarks || [])
         .filter((b) => b.tag === 'Đề xuất mua')
         .forEach((b) => {
@@ -936,7 +942,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
           });
         });
 
-      // Đưa các đề xuất do AI bóc tách vào bảng đề xuất
       if (au.aiResult && Array.isArray(au.aiResult.de_xuat_mua)) {
         au.aiResult.de_xuat_mua.forEach((d) => {
           proposalRows.push({
@@ -969,7 +974,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       }
     }
 
-    // 3. Tạo file Excel (.xlsx) 4 sheet
     const wb = XLSX.utils.book_new();
     const wsInfo = XLSX.utils.json_to_sheet([
       { 'Hạng mục': 'Đơn vị khảo sát', 'Nội dung': sv.name },
@@ -1027,7 +1031,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
           return;
         }
       }
-      // Tải trực tiếp về mục Tệp (Files) của iPhone
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');
       a.href = url;
@@ -1046,12 +1049,10 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
 
   // ==================== GẮN SỰ KIỆN & KHỞI CHẠY ====================
   function bindEvents() {
-    // Đóng modal chung
     document.querySelectorAll('.close-modal').forEach((btn) => {
       btn.onclick = () => btn.closest('.modal').classList.add('hidden');
     });
 
-    // Chuyển tab trong chi tiết đơn vị
     document.querySelectorAll('.tab').forEach((tab) => {
       tab.onclick = () => {
         document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
@@ -1061,7 +1062,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       };
     });
 
-    // Điều hướng
     $('btn-open-settings').onclick = () => {
       const s = getSettings();
       $('set-api-key').value = s.apiKey;
@@ -1074,7 +1074,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
     $('btn-back-surveys').onclick = () => { renderSurveys(); switchView('view-surveys'); };
     $('btn-back-detail').onclick = () => { renderRooms(); switchView('view-detail'); };
 
-    // Tạo hồ sơ khảo sát mới
     $('btn-new-survey').onclick = () => {
       $('form-new-survey').reset();
       $('new-survey-date').value = todayStr();
@@ -1102,7 +1101,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       showToast('Đã tạo hồ sơ & thư mục khoa/phòng!');
     };
 
-    // Lưu & xóa thông tin đơn vị
     $('form-edit-info').onsubmit = async (e) => {
       e.preventDefault();
       const sv = state.currentSurvey;
@@ -1132,7 +1130,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       showToast('Đã xóa hồ sơ');
     };
 
-    // Thêm / sửa / xóa phòng
     $('btn-add-room').onclick = () => {
       state.editingRoomId = null;
       $('modal-room-title').textContent = 'Thêm khoa / phòng mới';
@@ -1181,7 +1178,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       showToast('Đã xóa phòng');
     };
 
-    // Chụp ảnh & Chọn thư viện
     $('input-camera').onchange = async (e) => {
       await handlePhotoFiles(e.target.files);
       e.target.value = '';
@@ -1191,7 +1187,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       e.target.value = '';
     };
 
-    // Modal sửa ảnh
     document.querySelectorAll('#modal-status-group .status-pill').forEach((btn) => {
       btn.onclick = () => {
         document.querySelectorAll('#modal-status-group .status-pill').forEach((b) => b.classList.remove('selected'));
@@ -1223,7 +1218,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       showToast('Đã xóa ảnh');
     };
 
-    // Ghi âm & Bookmark
     $('btn-start-record').onclick = startRecording;
     $('btn-stop-record').onclick = () => stopRecording(true);
     $('btn-cancel-record').onclick = () => {
@@ -1251,7 +1245,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       e.target.value = '';
     };
 
-    // Thêm bookmark khi đang nghe lại file ghi âm
     document.querySelectorAll('[data-play-tag]').forEach((btn) => {
       btn.onclick = async () => {
         const au = await dbGet('audios', state.currentAudioId);
@@ -1286,7 +1279,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       showToast('Đã xóa bản ghi âm');
     };
 
-    // Xuất dữ liệu
     $('btn-open-export').onclick = () => {
       $('export-progress').classList.add('hidden');
       openModal('modal-export');
@@ -1294,7 +1286,6 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
     $('btn-export-download').onclick = () => handleExport('download');
     $('btn-export-share').onclick = () => handleExport('share');
 
-    // Cài đặt & Persistence
     $('form-settings').onsubmit = (e) => {
       e.preventDefault();
       localStorage.setItem('med_gemini_key', $('set-api-key').value.trim());
@@ -1307,7 +1298,7 @@ Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ theo đúng c�
       if (navigator.storage && navigator.storage.persist) {
         const granted = await navigator.storage.persist();
         updateStorageInfo();
-        showToast(granted ? 'Đã bật chế độ bảo vệ bộ nhớ!' : 'iOS tự động quản lý bộ nhớ cho PWA đã ghim Home Screen.');
+        showToast(granted ? 'Đã bật chế độ bảo vệ bộ nhớ!' : 'iOS tự động quản lý bộ nhớ cho PWA.');
       }
     };
   }
