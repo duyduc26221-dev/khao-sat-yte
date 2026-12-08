@@ -29,16 +29,25 @@ html, body {
   overflow: hidden; overscroll-behavior: none;
 }
 
-#app { height: 100%; position: relative; background: var(--bg); }
-.view { display: none; flex-direction: column; height: 100%; width: 100%; }
-.view.active { display: flex; }
+#app {
+  height: 100%;
+  position: relative;
+  z-index: 2;
+  background: var(--bg);
+}
 
-/* Header gọn chuẩn iOS */
 .topbar {
-  background: #ffffff; color: var(--text);
-  padding: 8px 14px 10px;
-  display: flex; align-items: center; gap: 8px;
-  flex-shrink: 0; border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: #ffffff;
+  color: var(--text);
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
 }
 .topbar-title { flex: 1; min-width: 0; }
 .topbar h1, .topbar h2 {
