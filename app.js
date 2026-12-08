@@ -32,7 +32,6 @@
     trong: []
   };
 
-  // Gợi ý thiết bị tự động theo tên phòng (0 API, 100% offline)
   const DEVICE_SUGGESTIONS = [
     { keys: ['kham benh'], items: ['Máy điện tim ECG', 'Máy đo huyết áp', 'Máy đo SpO2', 'Đèn khám', 'Máy đo đường huyết', 'Cân sức khỏe', 'Máy tính khám bệnh'] },
     { keys: ['cap cuu', 'tieu phau', 'hoi suc', 'phau thuat'], items: ['Monitor 5 thông số', 'Máy sốc tim', 'Máy hút dịch', 'Bơm tiêm điện', 'Máy truyền dịch', 'Đèn tiểu phẫu', 'Máy thở / Bình oxy', 'Bàn tiểu phẫu'] },
@@ -55,7 +54,7 @@
   };
 
   const DEFAULT_MEDICAL_VOCAB =
-    'máy siêu âm (GE Logiq, Versana, Voluson, Philips EPIQ), máy xét nghiệm sinh hóa (Bioelab ES-200), máy huyết học, máy nước tiểu, máy X-quang DR/CR, CT Scanner, Cone-Beam CT, máy nội soi tiêu hóa/tai mũi họng (Olympus, Richard Wolf), monitor theo dõi bệnh nhân 5 thông số (Infinium Omni), máy sốc tim (Rescue Life), máy điện tim ECG, ghế răng (TPC), máy kéo giãn cột sống, sóng ngắn, điện xung, nồi hấp tiệt trùng, máy thở, bơm tiêm điện, máy truyền dịch, đầu dò convex/linear/tim/4D, hóa chất, vật tư tiêu hao, nguồn điện 3 pha, ổn áp, lưu điện UPS, mạng LAN, HIS, LIS, PACS.';
+    'máy siêu âm (GE Logiq, Versana, Voluson, Philips EPIQ, Aloka), máy xét nghiệm sinh hóa (Bioelab ES-200), máy huyết học, máy nước tiểu, máy X-quang DR/CR, CT Scanner, Cone-Beam CT, máy nội soi tiêu hóa/tai mũi họng (Olympus, Richard Wolf), monitor theo dõi bệnh nhân 5 thông số (Infinium Omni), máy sốc tim (Rescue Life), máy điện tim ECG, ghế răng (TPC), máy kéo giãn cột sống, sóng ngắn, điện xung, nồi hấp tiệt trùng, máy thở, bơm tiêm điện, máy truyền dịch, đầu dò convex/linear/tim/4D, hóa chất, vật tư tiêu hao, nguồn điện 3 pha, ổn áp, lưu điện UPS, mạng LAN, HIS, LIS, PACS.';
 
   const STATUS_LABELS = {
     good: 'Đang dùng tốt',
@@ -63,9 +62,9 @@
     replace: 'Cần thay thế'
   };
 
-  // ==================== INDEXEDDB WRAPPER ====================
+  // ==================== INDEXEDDB WRAPPER (v2: Thêm bảng devices) ====================
   const DB_NAME = 'MedSurveyPWA_DB';
-  const DB_VERSION = 1;
+  const DB_VERSION = 2;
   let db = null;
 
   function openDB() {
@@ -76,10 +75,21 @@
         if (!database.objectStoreNames.contains('surveys')) {
           database.createObjectStore('surveys', { keyPath: 'id' });
         }
+        if (!database.objectStoreNames.contains('devices')) {
+          const ds = database.createObjectStore('devices', { keyPath: 'id' });
+          ds.createIndex('surveyId', 'surveyId', { unique: false });
+          ds.createIndex('roomId', 'roomId', { unique: false });
+        }
         if (!database.objectStoreNames.contains('photos')) {
           const ps = database.createObjectStore('photos', { keyPath: 'id' });
           ps.createIndex('surveyId', 'surveyId', { unique: false });
           ps.createIndex('roomId', 'roomId', { unique: false });
+          ps.createIndex('deviceId', 'deviceId', { unique: false });
+        } else {
+          const ps = e.target.transaction.objectStore('photos');
+          if (!ps.indexNames.contains('deviceId')) {
+            ps.createIndex('deviceId', 'deviceId', { unique: false });
+          }
         }
         if (!database.objectStoreNames.contains('audios')) {
           const as = database.createObjectStore('audios', { keyPath: 'id' });
@@ -112,14 +122,15 @@
   const state = {
     currentSurvey: null,
     currentRoomId: null,
-    quickCamRoomId: null,
+    currentDevice: null,
+    quickCamDeviceId: null,
+    pendingDevicePhotoDataUrl: null,
     roomFilter: 'all',
-    activeDeviceName: '',
-    defaultPhotoStatus: 'good',
     editingPhotoId: null,
     editingRoomId: null,
+    editingDeviceId: null,
     currentAudioId: null,
-    objectUrls: [],
+    audioUrlCache: [],
     mediaRecorder: null,
     audioStream: null,
     recChunks: [],
@@ -129,16 +140,7 @@
     wakeLock: null
   };
 
-  const photoUrlCache = new Map();
-  function getPhotoUrl(photo) {
-    if (!photo || !photo.blob) return '';
-    if (photoUrlCache.has(photo.id)) return photoUrlCache.get(photo.id);
-    const url = URL.createObjectURL(photo.blob);
-    photoUrlCache.set(photo.id, url);
-    return url;
-  }
-
-  // ==================== TIỆN ÍCH ====================
+  // ==================== TIỆN ÍCH ẢNH AN TOÀN CHO iOS SAFARI ====================
   const $ = (id) => document.getElementById(id);
 
   function uid() {
@@ -190,12 +192,6 @@
     toastTimer = setTimeout(() => t.classList.add('hidden'), 2600);
   }
 
-  function trackUrl(blob) {
-    const url = URL.createObjectURL(blob);
-    state.objectUrls.push(url);
-    return url;
-  }
-
   function switchView(viewId) {
     document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
     $(viewId).classList.add('active');
@@ -212,20 +208,78 @@
     return DEFAULT_DEVICES;
   }
 
-  // Đọc giọng nói tiếng Việt ra chữ (Web Speech API - 0 API)
-  function startVoiceInput(targetInputId, btnEl, onResultExtra) {
+  // Nén ảnh trả về thẳng chuỗi Data URL (Base64) -> Triệt tiêu hoàn toàn lỗi dấu "?" trên iOS Safari
+  function compressImageToDataUrl(file, maxDim = 1400, quality = 0.8) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const img = new Image();
+        img.onload = () => {
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const ratio = Math.min(maxDim / width, maxDim / height);
+            width = Math.round(width * ratio);
+            height = Math.round(height * ratio);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, width, height);
+          try {
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          } catch (_) {
+            resolve(ev.target.result);
+          }
+        };
+        img.onerror = () => resolve(ev.target.result);
+        img.src = ev.target.result;
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onloadend = () => resolve(r.result);
+      r.onerror = reject;
+      r.readAsDataURL(blob);
+    });
+  }
+
+  // Tự động nâng cấp ảnh cũ (dạng Blob) sang chuỗi Data URL để không bao giờ bị mất hình
+  async function ensurePhotoDataUrl(ph) {
+    if (ph.dataUrl && ph.dataUrl.startsWith('data:')) return ph.dataUrl;
+    if (ph.blob) {
+      try {
+        ph.dataUrl = await blobToDataUrl(ph.blob);
+        delete ph.blob;
+        await dbPut('photos', ph);
+        return ph.dataUrl;
+      } catch (_) {}
+    }
+    return '';
+  }
+
+  function dataUrlToBase64Parts(dataUrl) {
+    const match = String(dataUrl || '').match(/^data:([^;]+);base64,(.+)$/);
+    if (!match) return { mimeType: 'image/jpeg', base64: '' };
+    return { mimeType: match[1], base64: match[2] };
+  }
+
+  function startVoiceInput(targetInputId, btnEl) {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      showToast('Trình duyệt không hỗ trợ nhập giọng nói trực tiếp. Hãy dùng nút micro trên bàn phím iPhone.');
+      showToast('Hãy dùng nút micro trên bàn phím iPhone để nói.');
       return;
     }
     const rec = new SpeechRecognition();
     rec.lang = 'vi-VN';
     rec.interimResults = false;
-    rec.maxAlternatives = 1;
-
     btnEl.classList.add('listening');
-    showToast('Đang nghe... Hãy nói rõ tên máy hoặc ghi chú');
+    showToast('Đang nghe...');
 
     rec.onresult = (e) => {
       const text = e.results[0][0].transcript;
@@ -236,37 +290,11 @@
         input.value = text;
       }
       input.dispatchEvent(new Event('input'));
-      if (onResultExtra) onResultExtra(text);
       showToast('Đã điền: ' + text);
     };
-    rec.onerror = () => showToast('Không nhận diện được giọng nói, thử lại nhé.');
+    rec.onerror = () => showToast('Không nhận diện được giọng nói.');
     rec.onend = () => btnEl.classList.remove('listening');
     rec.start();
-  }
-
-  function compressImage(file, maxDim = 1600, quality = 0.82) {
-    return new Promise((resolve) => {
-      if (!file || !file.type || !file.type.startsWith('image/')) return resolve(file);
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        URL.revokeObjectURL(url);
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          const ratio = Math.min(maxDim / width, maxDim / height);
-          width = Math.round(width * ratio);
-          height = Math.round(height * ratio);
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, width, height);
-        canvas.toBlob((blob) => resolve(blob || file), 'image/jpeg', quality);
-      };
-      img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
-      img.src = url;
-    });
   }
 
   async function updateStorageInfo() {
@@ -282,9 +310,69 @@
     } catch (_) {}
   }
 
+  // ==================== GEMINI AI HELPERS (BIỂN PHÒNG, TEM MÁY & GHI ÂM) ====================
+  function getSettings() {
+    return {
+      apiKey: localStorage.getItem('med_gemini_key') || '',
+      model: localStorage.getItem('med_gemini_model') || 'gemini-2.5-flash',
+      vocab: localStorage.getItem('med_gemini_vocab') || DEFAULT_MEDICAL_VOCAB
+    };
+  }
+
+  async function callGeminiVisionJSON(dataUrl, promptText) {
+    const { apiKey, model } = getSettings();
+    if (!apiKey) throw new Error('Chưa nhập Gemini API Key trong Cài đặt ⚙️');
+
+    const { mimeType, base64 } = dataUrlToBase64Parts(dataUrl);
+    if (!base64) throw new Error('Không đọc được dữ liệu ảnh');
+
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{
+            parts: [
+              { inline_data: { mime_type: mimeType, data: base64 } },
+              { text: promptText }
+            ]
+          }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.1 }
+        })
+      }
+    );
+    if (!res.ok) throw new Error(`Lỗi Gemini API (${res.status})`);
+    const data = await res.json();
+    const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+    return JSON.parse(cleaned);
+  }
+
+  async function aiReadRoomSign(dataUrl) {
+    const prompt = `Bạn đang đọc biển tên khoa/phòng trong bệnh viện hoặc bệnh xá Việt Nam từ bức ảnh này.
+Trả về DUY NHẤT một JSON hợp lệ:
+{
+  "room_name": "Tên khoa/phòng viết chuẩn tiếng Việt, viết hoa chữ cái đầu hợp lý (VD: Phòng Nội soi tiêu hóa)"
+}`;
+    return callGeminiVisionJSON(dataUrl, prompt);
+  }
+
+  async function aiReadDeviceInfo(dataUrl, roomName = '') {
+    const prompt = `Bạn là kỹ sư thiết bị y tế. Hãy quan sát ảnh máy y tế hoặc tem thông số máy này (thuộc phòng: ${roomName}).
+Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
+{
+  "model": "Tên ngắn gọn để đặt tên thư mục gồm Loại máy + Hãng + Model (VD: Máy siêu âm Aloka Prosound 2)",
+  "serial": "Số Serial (S/N) nếu thấy trên tem, không có để rỗng",
+  "note": "Thông tin ngắn gọn: năm SX, xuất xứ, nguồn điện hoặc tình trạng cũ/hỏng nhìn thấy"
+}`;
+    return callGeminiVisionJSON(dataUrl, prompt);
+  }
+
   // ==================== MÀN HÌNH 1: DANH SÁCH ĐƠN VỊ ====================
   async function renderSurveys() {
     const surveys = (await dbGetAll('surveys')).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const devices = await dbGetAll('devices');
     const photos = await dbGetAll('photos');
     const audios = await dbGetAll('audios');
 
@@ -298,18 +386,18 @@
     $('survey-empty').classList.add('hidden');
 
     surveys.forEach((sv) => {
+      const dCount = devices.filter((d) => d.surveyId === sv.id).length;
       const pCount = photos.filter((p) => p.surveyId === sv.id).length;
       const aCount = audios.filter((a) => a.surveyId === sv.id).length;
       const doneRooms = (sv.rooms || []).filter((r) => r.done).length;
-      const totalRooms = (sv.rooms || []).length;
       const card = document.createElement('div');
       card.className = 'card';
       card.innerHTML = `
         <div class="card-title">${escapeHtml(sv.name)}</div>
         <div class="card-meta">
           <span>📅 ${escapeHtml(sv.date || '')}</span>
-          <span>🏢 ${doneRooms}/${totalRooms} phòng xong</span>
-          <span class="pill-count">📷 ${pCount} ảnh</span>
+          <span>🏢 ${doneRooms}/${(sv.rooms || []).length} phòng</span>
+          <span class="pill-count">🩺 ${dCount} máy · 📷 ${pCount} ảnh</span>
           ${aCount > 0 ? `<span class="pill-ai">🎙️ ${aCount} ghi âm</span>` : ''}
         </div>
       `;
@@ -319,7 +407,7 @@
     updateStorageInfo();
   }
 
-  // ==================== MÀN HÌNH 2: CHI TIẾT ĐƠN VỊ ====================
+  // ==================== MÀN HÌNH 2: CHI TIẾT ĐƠN VỊ (KHOA / PHÒNG) ====================
   async function openSurveyDetail(surveyId) {
     const sv = await dbGet('surveys', surveyId);
     if (!sv) return;
@@ -343,20 +431,21 @@
   async function renderRooms() {
     const sv = state.currentSurvey;
     if (!sv) return;
+    const devices = await dbGetByIndex('devices', 'surveyId', sv.id);
     const photos = await dbGetByIndex('photos', 'surveyId', sv.id);
     const rooms = sv.rooms || [];
     const doneCount = rooms.filter((r) => r.done).length;
     const pct = rooms.length ? Math.round((doneCount / rooms.length) * 100) : 0;
 
-    $('room-stats').textContent = `Đã xong ${doneCount}/${rooms.length} phòng · ${photos.length} ảnh`;
+    $('room-stats').textContent = `Xong ${doneCount}/${rooms.length} phòng · ${devices.length} máy · ${photos.length} ảnh`;
     $('room-progress-fill').style.width = `${pct}%`;
 
     const grid = $('room-list');
     grid.innerHTML = '';
 
     const filtered = rooms.filter((rm) => {
-      const rmPhotos = photos.filter((p) => p.roomId === rm.id);
-      const hasIssue = rmPhotos.some((p) => p.status === 'replace' || p.status === 'old');
+      const rmDevices = devices.filter((d) => d.roomId === rm.id);
+      const hasIssue = rmDevices.some((d) => d.status === 'replace' || d.status === 'old');
       if (state.roomFilter === 'done') return !!rm.done;
       if (state.roomFilter === 'pending') return !rm.done;
       if (state.roomFilter === 'issue') return hasIssue;
@@ -369,66 +458,49 @@
     }
 
     filtered.forEach((rm) => {
+      const rmDevices = devices.filter((d) => d.roomId === rm.id);
       const rmPhotos = photos.filter((p) => p.roomId === rm.id);
-      const replaceCount = rmPhotos.filter((p) => p.status === 'replace' || p.status === 'old').length;
+      const issueCount = rmDevices.filter((d) => d.status === 'replace' || d.status === 'old').length;
 
       const card = document.createElement('div');
       card.className = `room-card ${rm.done ? 'room-done' : ''}`;
       card.innerHTML = `
         <div class="room-head">
           <div class="room-name">${escapeHtml(rm.name)}</div>
-          <button type="button" class="room-done-btn ${rm.done ? 'checked' : ''}" title="Đánh dấu xong phòng">✓</button>
+          <button type="button" class="room-done-btn ${rm.done ? 'checked' : ''}" title="Đánh dấu xong">✓</button>
         </div>
         <div class="room-footer">
           <div class="room-badges">
-            <span class="pill-count">📷 ${rmPhotos.length} ảnh</span>
-            ${replaceCount > 0 ? `<span style="color:#dc2626;font-weight:700">⚠️ ${replaceCount} hỏng/cũ</span>` : ''}
+            <span class="pill-count">📁 ${rmDevices.length} máy · 📷 ${rmPhotos.length}</span>
+            ${issueCount > 0 ? `<span style="color:#dc2626;font-weight:700">⚠️ ${issueCount} máy cũ/hỏng</span>` : ''}
           </div>
-          <button type="button" class="quick-cam-btn" title="Chụp nhanh vào phòng này">📷</button>
+          <span>→</span>
         </div>
       `;
 
-      // Chạm thẻ để mở phòng
       card.onclick = () => openRoomView(rm.id);
-
-      // Nút đánh dấu xong phòng ngay bên ngoài
       card.querySelector('.room-done-btn').onclick = async (e) => {
         e.stopPropagation();
         rm.done = !rm.done;
         await dbPut('surveys', state.currentSurvey);
         await renderRooms();
       };
-
-      // Nút chụp nhanh 1 chạm ngay từ danh sách khoa/phòng
-      card.querySelector('.quick-cam-btn').onclick = (e) => {
-        e.stopPropagation();
-        state.quickCamRoomId = rm.id;
-        $('input-quick-camera').click();
-      };
-
       grid.appendChild(card);
     });
   }
 
-  // ==================== MÀN HÌNH 3: CHỤP ẢNH TRONG PHÒNG ====================
+  // ==================== MÀN HÌNH 3: DANH SÁCH THƯ MỤC MÁY TRONG PHÒNG ====================
   async function openRoomView(roomId) {
     state.currentRoomId = roomId;
     const rm = state.currentSurvey.rooms.find((r) => r.id === roomId);
     if (!rm) return;
 
-    // Reset máy đang khóa khi đổi phòng mới
-    state.activeDeviceName = '';
-    state.defaultPhotoStatus = 'good';
-    $('active-device-input').value = '';
-    updateDefaultStatusUI();
-
     $('room-view-title').textContent = rm.name;
     updateRoomDoneHeaderBtn(rm);
-    renderDeviceSuggestions(rm.name);
     renderRoomInfra(rm);
-    $('batch-ai-status').classList.add('hidden');
+    $('room-ai-loading').classList.add('hidden');
 
-    await renderRoomPhotos();
+    await renderRoomDevices();
     switchView('view-room');
   }
 
@@ -438,41 +510,11 @@
     btn.textContent = rm.done ? '✓ Đã xong' : '✓ Xong';
   }
 
-  function updateDefaultStatusUI() {
-    document.querySelectorAll('[data-def-st]').forEach((b) => {
-      b.className = `q-status ${b.dataset.defSt === state.defaultPhotoStatus ? 'active-' + state.defaultPhotoStatus : ''}`;
-    });
-  }
-
-  function renderDeviceSuggestions(roomName) {
-    const chips = getSuggestionsForRoom(roomName);
-    const wrap = $('device-chips');
-    wrap.innerHTML = '';
-    chips.forEach((name) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `device-chip ${state.activeDeviceName === name ? 'selected' : ''}`;
-      btn.textContent = name;
-      btn.onclick = () => {
-        if (state.activeDeviceName === name) {
-          state.activeDeviceName = '';
-          $('active-device-input').value = '';
-        } else {
-          state.activeDeviceName = name;
-          $('active-device-input').value = name;
-        }
-        renderDeviceSuggestions(roomName);
-      };
-      wrap.appendChild(btn);
-    });
-  }
-
   function renderRoomInfra(rm) {
     rm.infra = rm.infra || {};
     let count = 0;
     document.querySelectorAll('#infra-checks .infra-chip').forEach((btn) => {
-      const key = btn.dataset.infra;
-      const active = !!rm.infra[key];
+      const active = !!rm.infra[btn.dataset.infra];
       if (active) count++;
       btn.classList.toggle('active', active);
     });
@@ -480,13 +522,198 @@
     $('infra-badge').textContent = `${count}/5 đạt${rm.infraNote ? ' · Có ghi chú' : ''}`;
   }
 
-  async function renderRoomPhotos() {
-    const photos = (await dbGetByIndex('photos', 'roomId', state.currentRoomId))
+  async function renderRoomDevices() {
+    const devices = (await dbGetByIndex('devices', 'roomId', state.currentRoomId))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const roomPhotos = await dbGetByIndex('photos', 'roomId', state.currentRoomId);
+
+    $('room-view-count').textContent = `${devices.length} thư mục máy · ${roomPhotos.length} ảnh`;
+
+    const listEl = $('device-list');
+    listEl.innerHTML = '';
+
+    if (devices.length === 0) {
+      $('device-empty').classList.remove('hidden');
+    } else {
+      $('device-empty').classList.add('hidden');
+    }
+
+    for (const dev of devices) {
+      const devPhotos = roomPhotos
+        .filter((p) => p.deviceId === dev.id)
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      let thumbSrc = '';
+      if (devPhotos.length > 0) {
+        thumbSrc = await ensurePhotoDataUrl(devPhotos[0]);
+      }
+
+      const card = document.createElement('div');
+      card.className = 'device-card';
+      card.innerHTML = `
+        <div class="device-thumb-box">
+          ${thumbSrc ? `<img src="${thumbSrc}" alt="Máy" />` : '📁'}
+        </div>
+        <div class="device-card-body">
+          <div class="device-card-title">${escapeHtml(dev.name)}</div>
+          <div class="device-card-sub">
+            📷 ${devPhotos.length} ảnh${dev.serial ? ' · S/N: ' + escapeHtml(dev.serial) : ''}
+          </div>
+          <div class="device-card-actions">
+            <button type="button" class="q-status ${dev.status === 'good' ? 'active-good' : ''}" data-st="good">Tốt</button>
+            <button type="button" class="q-status ${dev.status === 'old' ? 'active-old' : ''}" data-st="old">Hỏng/Cũ</button>
+            <button type="button" class="q-status ${dev.status === 'replace' ? 'active-replace' : ''}" data-st="replace">Cần thay</button>
+          </div>
+        </div>
+        <button type="button" class="quick-cam-btn" title="Chụp thêm ảnh vào máy này">📷</button>
+      `;
+
+      card.onclick = () => openDeviceView(dev.id);
+
+      // Đổi trạng thái máy tại chỗ
+      card.querySelectorAll('.q-status').forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.stopPropagation();
+          dev.status = btn.dataset.st;
+          await dbPut('devices', dev);
+          card.querySelectorAll('.q-status').forEach((b) => {
+            b.className = `q-status ${b.dataset.st === dev.status ? 'active-' + dev.status : ''}`;
+          });
+        };
+      });
+
+      // Chụp thêm ảnh nhanh vào đúng thư mục máy này
+      card.querySelector('.quick-cam-btn').onclick = (e) => {
+        e.stopPropagation();
+        state.quickCamDeviceId = dev.id;
+        $('input-quick-device-cam').click();
+      };
+
+      listEl.appendChild(card);
+    }
+
+    // Hiển thị ảnh cũ không có deviceId (nếu người dùng có chụp ở phiên bản v1/v2)
+    const legacyPhotos = roomPhotos.filter((p) => !p.deviceId);
+    const legacyWrap = $('legacy-photos-wrap');
+    const legacyList = $('legacy-photo-list');
+    if (legacyPhotos.length > 0) {
+      legacyWrap.classList.remove('hidden');
+      legacyList.innerHTML = '';
+      for (const ph of legacyPhotos) {
+        const src = await ensurePhotoDataUrl(ph);
+        const item = document.createElement('div');
+        item.className = 'photo-card';
+        item.innerHTML = `
+          <img class="photo-thumb" src="${src}" alt="Ảnh cũ" />
+          <div class="photo-info">
+            <div class="photo-fname">${escapeHtml(ph.fileName)}</div>
+            <div class="photo-note-preview">${escapeHtml(ph.model || 'Ảnh lẻ chưa gán máy')}</div>
+          </div>
+        `;
+        item.onclick = () => openPhotoModal(ph.id);
+        legacyList.appendChild(item);
+      }
+    } else {
+      legacyWrap.classList.add('hidden');
+    }
+  }
+
+  // Chụp 1 ảnh tem -> AI đọc -> Tự tạo thư mục máy mới & lưu ảnh đó vào trong luôn
+  async function handleQuickAiCreateDevice(file) {
+    if (!file) return;
+    const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
+    const loadingEl = $('room-ai-loading');
+    loadingEl.classList.remove('hidden');
+    loadingEl.textContent = 'Đang nén ảnh & gửi AI nhận diện tên máy...';
+
+    try {
+      const dataUrl = await compressImageToDataUrl(file);
+      let modelName = '';
+      let serial = '';
+      let note = '';
+
+      if (getSettings().apiKey) {
+        try {
+          const info = await aiReadDeviceInfo(dataUrl, rm.name);
+          modelName = info.model || '';
+          serial = info.serial || '';
+          note = info.note || '';
+        } catch (aiErr) {
+          showToast('AI không đọc được (' + aiErr.message + '), tự tạo thư mục tạm.');
+        }
+      } else {
+        showToast('Chưa có API Key -> Tạo thư mục tạm, bạn có thể đổi tên sau.');
+      }
+
+      const existingDevs = await dbGetByIndex('devices', 'roomId', rm.id);
+      if (!modelName) modelName = `Thiết bị ${existingDevs.length + 1}`;
+
+      const newDev = {
+        id: uid(),
+        surveyId: state.currentSurvey.id,
+        roomId: rm.id,
+        roomName: rm.name,
+        name: modelName,
+        serial,
+        status: 'good',
+        note,
+        createdAt: Date.now()
+      };
+      await dbPut('devices', newDev);
+
+      // Lưu luôn bức ảnh vừa chụp thành ảnh 01 trong thư mục máy mới
+      const fileName = `${sanitizeFileName(modelName)}_01.jpg`;
+      await dbPut('photos', {
+        id: uid(),
+        surveyId: state.currentSurvey.id,
+        roomId: rm.id,
+        roomName: rm.name,
+        deviceId: newDev.id,
+        deviceName: newDev.name,
+        fileName,
+        dataUrl,
+        note: 'Ảnh nhận diện / tem máy',
+        createdAt: Date.now()
+      });
+
+      loadingEl.classList.add('hidden');
+      showToast(`Đã tạo thư mục: ${newDev.name}`);
+      await openDeviceView(newDev.id);
+    } catch (err) {
+      loadingEl.classList.add('hidden');
+      showToast('Lỗi xử lý ảnh: ' + err.message);
+    }
+  }
+
+  // ==================== MÀN HÌNH 4: CHI TIẾT THƯ MỤC 1 MÁY (NHIỀU ẢNH) ====================
+  async function openDeviceView(deviceId) {
+    const dev = await dbGet('devices', deviceId);
+    if (!dev) return;
+    state.currentDevice = dev;
+
+    $('device-view-title').textContent = dev.name;
+    renderDeviceSummaryCard(dev);
+    await renderDevicePhotos();
+    switchView('view-device');
+  }
+
+  function renderDeviceSummaryCard(dev) {
+    document.querySelectorAll('#device-view-status-row .q-status').forEach((b) => {
+      b.className = `q-status ${b.dataset.devSt === (dev.status || 'good') ? 'active-' + (dev.status || 'good') : ''}`;
+    });
+    const lines = [];
+    if (dev.serial) lines.push(`<div><strong>Số Serial (S/N):</strong> ${escapeHtml(dev.serial)}</div>`);
+    if (dev.note) lines.push(`<div><strong>Ghi chú:</strong> ${escapeHtml(dev.note)}</div>`);
+    if (lines.length === 0) lines.push(`<div class="muted-text" style="margin:0;">Chưa có Serial/ghi chú. Bấm ✏️ góc trên hoặc bấm ✨ AI đọc trên ảnh tem máy.</div>`);
+    $('device-view-meta').innerHTML = lines.join('');
+  }
+
+  async function renderDevicePhotos() {
+    const dev = state.currentDevice;
+    if (!dev) return;
+    const photos = (await dbGetByIndex('photos', 'deviceId', dev.id))
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
-    $('room-view-count').textContent = `${photos.length} ảnh trong thư mục phòng`;
-    $('room-ai-bar').classList.toggle('hidden', photos.length === 0);
-
+    $('device-view-sub').textContent = `${photos.length} ảnh trong thư mục máy`;
     const list = $('photo-list');
     list.innerHTML = '';
 
@@ -496,89 +723,98 @@
     }
     $('photo-empty').classList.add('hidden');
 
-    photos.forEach((ph) => {
-      const thumbUrl = getPhotoUrl(ph);
+    for (const ph of photos) {
+      const src = await ensurePhotoDataUrl(ph);
       const card = document.createElement('div');
       card.className = 'photo-card';
       card.innerHTML = `
-        <img class="photo-thumb" src="${thumbUrl}" alt="Ảnh thiết bị" loading="lazy" />
+        <img class="photo-thumb" src="${src}" alt="Ảnh máy" />
         <div class="photo-info">
           <div class="photo-fname">${escapeHtml(ph.fileName)}</div>
-          <div class="photo-model">${escapeHtml(ph.model || 'Chạm để nhập tên máy / tem')}</div>
-          ${ph.serial ? `<div class="photo-note-preview">S/N: ${escapeHtml(ph.serial)}</div>` : ''}
-          ${ph.note ? `<div class="photo-note-preview">📝 ${escapeHtml(ph.note)}</div>` : ''}
+          <div class="photo-note-preview">${escapeHtml(ph.note || 'Chạm ảnh để xem lớn hoặc ghi chú')}</div>
           <div class="quick-status-row">
-            <button type="button" class="q-status ${ph.status === 'good' ? 'active-good' : ''}" data-st="good">Tốt</button>
-            <button type="button" class="q-status ${ph.status === 'old' ? 'active-old' : ''}" data-st="old">Hỏng/Cũ</button>
-            <button type="button" class="q-status ${ph.status === 'replace' ? 'active-replace' : ''}" data-st="replace">Cần thay</button>
-            <button type="button" class="q-ai-btn" title="AI tự đọc tên máy và tem">✨ AI đọc</button>
+            <button type="button" class="q-ai-btn">✨ AI đọc tem cập nhật tên máy</button>
           </div>
         </div>
       `;
 
       card.querySelector('.photo-thumb').onclick = () => openPhotoModal(ph.id);
-      card.querySelector('.photo-model').onclick = () => openPhotoModal(ph.id);
-      card.querySelector('.photo-fname').onclick = () => openPhotoModal(ph.id);
+      card.querySelector('.photo-note-preview').onclick = () => openPhotoModal(ph.id);
 
-      card.querySelectorAll('.q-status').forEach((btn) => {
-        btn.onclick = async (e) => {
-          e.stopPropagation();
-          ph.status = btn.dataset.st;
-          await dbPut('photos', ph);
-          card.querySelectorAll('.q-status').forEach((b) => {
-            b.className = `q-status ${b.dataset.st === ph.status ? 'active-' + ph.status : ''}`;
-          });
-        };
-      });
-
-      // Nút AI đọc nhanh ngay trên thẻ ảnh
+      // AI đọc tem ảnh này -> cập nhật tên thư mục máy + Serial + Ghi chú, KHÔNG làm mất ảnh
       card.querySelector('.q-ai-btn').onclick = async (e) => {
         e.stopPropagation();
         const btn = e.currentTarget;
         btn.disabled = true;
-        btn.textContent = '⏳...';
+        btn.textContent = '⏳ AI đang đọc...';
         try {
-          await analyzeSinglePhotoWithAI(ph);
-          await renderRoomPhotos();
-          showToast('AI đã tự điền thông tin máy!');
+          await runAiUpdateDeviceFromPhoto(ph);
+          btn.disabled = false;
+          btn.textContent = '✨ AI đọc tem cập nhật tên máy';
         } catch (err) {
           showToast(err.message);
           btn.disabled = false;
-          btn.textContent = '✨ AI đọc';
+          btn.textContent = '✨ AI đọc tem cập nhật tên máy';
         }
       };
 
       list.appendChild(card);
-    });
+    }
   }
 
-  async function handlePhotoFiles(fileList, targetRoomId = null, autoModel = '', autoStatus = 'good') {
+  async function runAiUpdateDeviceFromPhoto(ph) {
+    const dataUrl = await ensurePhotoDataUrl(ph);
+    const info = await aiReadDeviceInfo(dataUrl, ph.roomName || '');
+
+    const dev = ph.deviceId ? await dbGet('devices', ph.deviceId) : null;
+    if (dev) {
+      if (info.model) dev.name = info.model;
+      if (info.serial) dev.serial = info.serial;
+      if (info.note) dev.note = dev.note ? `${dev.note} | ${info.note}` : info.note;
+      await dbPut('devices', dev);
+
+      if (state.currentDevice && state.currentDevice.id === dev.id) {
+        state.currentDevice = dev;
+        $('device-view-title').textContent = dev.name;
+        renderDeviceSummaryCard(dev);
+      }
+      showToast(`Đã cập nhật tên thư mục: ${dev.name}`);
+    } else {
+      // Ảnh lẻ từ bản cũ
+      if (info.model) ph.model = info.model;
+      if (info.serial) ph.serial = info.serial;
+      if (info.note) ph.note = info.note;
+      await dbPut('photos', ph);
+      await renderRoomDevices();
+      showToast('AI đã đọc xong ảnh!');
+    }
+  }
+
+  async function addPhotosToDevice(fileList, targetDeviceId = null) {
     if (!fileList || fileList.length === 0) return;
-    const rid = targetRoomId || state.currentRoomId;
-    const rm = state.currentSurvey.rooms.find((r) => r.id === rid);
-    if (!rm) return;
+    const devId = targetDeviceId || state.currentDevice?.id;
+    const dev = await dbGet('devices', devId);
+    if (!dev) return;
 
-    const existing = await dbGetByIndex('photos', 'roomId', rid);
+    const existing = await dbGetByIndex('photos', 'deviceId', dev.id);
     let seq = existing.length;
-    const roomPrefix = sanitizeFileName(rm.name);
-    const devPrefix = autoModel ? '_' + sanitizeFileName(autoModel) : '';
+    const prefix = sanitizeFileName(dev.name);
 
-    showToast(`Đang lưu ${fileList.length} ảnh vào ${rm.name}...`);
+    showToast(`Đang lưu ${fileList.length} ảnh vào ${dev.name}...`);
     for (const file of Array.from(fileList)) {
       try {
         seq += 1;
-        const compressedBlob = await compressImage(file);
-        const fileName = `${roomPrefix}${devPrefix}_${String(seq).padStart(2, '0')}.jpg`;
+        const dataUrl = await compressImageToDataUrl(file);
+        const fileName = `${prefix}_${String(seq).padStart(2, '0')}.jpg`;
         await dbPut('photos', {
           id: uid(),
-          surveyId: state.currentSurvey.id,
-          roomId: rm.id,
-          roomName: rm.name,
+          surveyId: dev.surveyId,
+          roomId: dev.roomId,
+          roomName: dev.roomName,
+          deviceId: dev.id,
+          deviceName: dev.name,
           fileName,
-          blob: compressedBlob,
-          status: autoStatus || 'good',
-          model: autoModel || '',
-          serial: '',
+          dataUrl,
           note: '',
           createdAt: Date.now()
         });
@@ -586,113 +822,70 @@
         console.error(err);
       }
     }
-    if (!targetRoomId) {
-      await renderRoomPhotos();
+
+    if (targetDeviceId) {
+      await renderRoomDevices();
     } else {
-      await renderRooms();
+      await renderDevicePhotos();
     }
     updateStorageInfo();
-    showToast(`Đã lưu ${fileList.length} ảnh vào ${rm.name}`);
+    showToast(`Đã lưu ${fileList.length} ảnh!`);
   }
 
   async function openPhotoModal(photoId) {
     const ph = await dbGet('photos', photoId);
     if (!ph) return;
     state.editingPhotoId = photoId;
+    const src = await ensurePhotoDataUrl(ph);
 
     $('modal-photo-filename').textContent = ph.fileName;
-    $('modal-photo-img').src = getPhotoUrl(ph);
-    $('photo-model').value = ph.model || '';
-    $('photo-serial').value = ph.serial || '';
+    $('modal-photo-img').src = src;
     $('photo-note').value = ph.note || '';
-
-    document.querySelectorAll('#modal-status-group .status-pill').forEach((b) => {
-      b.classList.toggle('selected', b.dataset.status === (ph.status || 'good'));
-    });
     openModal('modal-photo');
   }
 
-  // ==================== AI ĐỌC ẢNH & TEM MÁY (GEMINI VISION) ====================
-  async function analyzeSinglePhotoWithAI(ph) {
-    const { apiKey, model } = getSettings();
-    if (!apiKey) throw new Error('Chưa nhập Gemini API Key trong Cài đặt ⚙️');
+  // ==================== MODAL THÊM / SỬA MÁY ====================
+  function openDeviceModal(editDev = null) {
+    state.pendingDevicePhotoDataUrl = null;
+    $('ai-device-tag-status').classList.add('hidden');
+    const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
 
-    const base64Data = await blobToBase64(ph.blob);
-    const mimeType = ph.blob.type || 'image/jpeg';
-
-    const prompt = `Bạn là kỹ sư thiết bị y tế. Hãy quan sát ảnh chụp thiết bị y tế hoặc tem thông số máy này (thuộc phòng: ${ph.roomName || ''}).
-Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
-{
-  "model": "Tên thiết bị + Hãng sản xuất + Model đọc được trên máy hoặc tem (VD: Máy siêu âm GE Logiq P8)",
-  "serial": "Số Serial (S/N) nếu nhìn thấy trên tem, nếu không có để chuỗi rỗng",
-  "note": "Ghi chú ngắn gọn về năm SX, xuất xứ, cấu hình hoặc tình trạng nhìn thấy bằng mắt thường (cũ/mới/hỏng vỡ)"
-}`;
-
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { inline_data: { mime_type: mimeType, data: base64Data } },
-              { text: prompt }
-            ]
-          }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.1 }
-        })
-      }
-    );
-
-    if (!res.ok) throw new Error(`Lỗi Gemini API (${res.status})`);
-    const data = await res.json();
-    const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    const parsed = JSON.parse(cleaned);
-
-    if (parsed.model) ph.model = parsed.model;
-    if (parsed.serial) ph.serial = parsed.serial;
-    if (parsed.note) {
-      ph.note = ph.note ? `${ph.note} | ${parsed.note}` : parsed.note;
+    if (editDev) {
+      state.editingDeviceId = editDev.id;
+      $('modal-device-title').textContent = 'Sửa thông tin thư mục máy';
+      $('dev-name').value = editDev.name || '';
+      $('dev-serial').value = editDev.serial || '';
+      $('dev-note').value = editDev.note || '';
+      $('btn-delete-device').classList.remove('hidden');
+      setModalDeviceStatus(editDev.status || 'good');
+    } else {
+      state.editingDeviceId = null;
+      $('modal-device-title').textContent = 'Thêm thư mục máy mới';
+      $('form-device').reset();
+      $('btn-delete-device').classList.add('hidden');
+      setModalDeviceStatus('good');
     }
-    await dbPut('photos', ph);
-    return ph;
+
+    // Hiện chip gợi ý máy theo phòng
+    const chips = getSuggestionsForRoom(rm?.name || '');
+    const wrap = $('modal-device-chips');
+    wrap.innerHTML = '';
+    chips.forEach((name) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'device-chip';
+      b.textContent = name;
+      b.onclick = () => { $('dev-name').value = name; };
+      wrap.appendChild(b);
+    });
+
+    openModal('modal-device');
   }
 
-  async function batchAnalyzeRoomPhotos() {
-    const { apiKey } = getSettings();
-    if (!apiKey) {
-      showToast('Vui lòng nhập Gemini API Key trong Cài đặt ⚙️ trước.');
-      return;
-    }
-    const photos = await dbGetByIndex('photos', 'roomId', state.currentRoomId);
-    const targets = photos.filter((p) => !p.model || !p.serial);
-    if (targets.length === 0) {
-      showToast('Tất cả ảnh trong phòng đã có đủ tên máy và Serial.');
-      return;
-    }
-
-    const btn = $('btn-batch-ai-photos');
-    const st = $('batch-ai-status');
-    btn.disabled = true;
-    st.classList.remove('hidden');
-
-    let okCount = 0;
-    for (let i = 0; i < targets.length; i++) {
-      st.textContent = `✨ AI đang đọc ảnh ${i + 1}/${targets.length}...`;
-      try {
-        await analyzeSinglePhotoWithAI(targets[i]);
-        okCount++;
-      } catch (err) {
-        console.error(err);
-      }
-    }
-
-    btn.disabled = false;
-    st.classList.add('hidden');
-    await renderRoomPhotos();
-    showToast(`AI đã tự động đọc xong ${okCount}/${targets.length} ảnh!`);
+  function setModalDeviceStatus(st) {
+    document.querySelectorAll('#dev-status-group .status-pill').forEach((b) => {
+      b.classList.toggle('selected', b.dataset.status === st);
+    });
   }
 
   // ==================== GHI ÂM, BOOKMARK & NHẬP FILE ====================
@@ -703,11 +896,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
 
     const list = $('audio-list');
     list.innerHTML = '';
-
-    if (audios.length === 0) {
-      $('audio-empty').classList.remove('hidden');
-      return;
-    }
+    if (audios.length === 0) { $('audio-empty').classList.remove('hidden'); return; }
     $('audio-empty').classList.add('hidden');
 
     audios.forEach((au) => {
@@ -733,23 +922,16 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       try {
         state.wakeLock = await navigator.wakeLock.request('screen');
         $('wakelock-status').textContent = '● REC · Giữ sáng';
-      } catch (_) {
-        $('wakelock-status').textContent = '● REC';
-      }
+      } catch (_) { $('wakelock-status').textContent = '● REC'; }
     }
   }
-
   function releaseWakeLock() {
-    if (state.wakeLock) {
-      state.wakeLock.release().catch(() => {});
-      state.wakeLock = null;
-    }
+    if (state.wakeLock) { state.wakeLock.release().catch(() => {}); state.wakeLock = null; }
   }
 
   async function startRecording() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      showToast('Trình duyệt không hỗ trợ ghi âm trực tiếp.');
-      return;
+      showToast('Trình duyệt không hỗ trợ ghi âm trực tiếp.'); return;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -773,15 +955,11 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       state.recStartTime = Date.now();
       recorder.start(1000);
       await requestWakeLock();
-
       state.recTimerInt = setInterval(() => {
         $('rec-timer').textContent = formatTime((Date.now() - state.recStartTime) / 1000);
       }, 500);
-
       openModal('modal-recorder');
-    } catch (err) {
-      showToast('Không mở được Micro: ' + err.message);
-    }
+    } catch (err) { showToast('Không mở được Micro: ' + err.message); }
   }
 
   function stopRecording(save = true) {
@@ -789,28 +967,17 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     releaseWakeLock();
     const recorder = state.mediaRecorder;
     if (!recorder) { closeModal('modal-recorder'); return; }
-
     const duration = Math.floor((Date.now() - state.recStartTime) / 1000);
     const title = $('rec-title').value.trim() || `Ghi âm ${todayStr()}`;
 
     recorder.onstop = async () => {
-      if (state.audioStream) {
-        state.audioStream.getTracks().forEach((t) => t.stop());
-        state.audioStream = null;
-      }
+      if (state.audioStream) { state.audioStream.getTracks().forEach((t) => t.stop()); state.audioStream = null; }
       if (save && state.recChunks.length > 0) {
         const mimeType = recorder.mimeType || 'audio/mp4';
-        const blob = new Blob(state.recChunks, { type: mimeType });
         await dbPut('audios', {
-          id: uid(),
-          surveyId: state.currentSurvey.id,
-          title,
-          blob,
-          mimeType,
-          duration,
-          bookmarks: [...state.recBookmarks],
-          aiResult: null,
-          createdAt: Date.now()
+          id: uid(), surveyId: state.currentSurvey.id, title,
+          blob: new Blob(state.recChunks, { type: mimeType }), mimeType,
+          duration, bookmarks: [...state.recBookmarks], aiResult: null, createdAt: Date.now()
         });
         await renderAudios();
         updateStorageInfo();
@@ -819,14 +986,12 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       state.mediaRecorder = null;
       closeModal('modal-recorder');
     };
-
     if (recorder.state !== 'inactive') recorder.stop();
     else closeModal('modal-recorder');
   }
 
   function renderRecorderBookmarks() {
-    const el = $('rec-bm-list');
-    el.innerHTML = '';
+    const el = $('rec-bm-list'); el.innerHTML = '';
     state.recBookmarks.slice().reverse().forEach((bm) => {
       const div = document.createElement('div');
       div.className = 'bm-item';
@@ -838,15 +1003,10 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
   async function importAudioFile(file) {
     if (!file) return;
     await dbPut('audios', {
-      id: uid(),
-      surveyId: state.currentSurvey.id,
-      title: file.name.replace(/\.[^.]+$/, ''),
-      blob: file,
+      id: uid(), surveyId: state.currentSurvey.id,
+      title: file.name.replace(/\.[^.]+$/, ''), blob: file,
       mimeType: normalizeAudioMime(file.type, file.name),
-      duration: 0,
-      bookmarks: [],
-      aiResult: null,
-      createdAt: Date.now()
+      duration: 0, bookmarks: [], aiResult: null, createdAt: Date.now()
     });
     await renderAudios();
     updateStorageInfo();
@@ -870,100 +1030,60 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     const au = await dbGet('audios', audioId);
     if (!au) return;
     state.currentAudioId = audioId;
-
     $('audio-detail-title').textContent = au.title;
-    $('audio-player').src = trackUrl(au.blob);
+    const url = URL.createObjectURL(au.blob);
+    state.audioUrlCache.push(url);
+    $('audio-player').src = url;
     $('play-bm-note').value = '';
     $('ai-status').classList.add('hidden');
-
     renderAudioBookmarks(au);
     renderAiOutput(au.aiResult);
     openModal('modal-audio');
   }
 
   function renderAudioBookmarks(au) {
-    const el = $('audio-bm-list');
-    el.innerHTML = '';
+    const el = $('audio-bm-list'); el.innerHTML = '';
     const bms = (au.bookmarks || []).sort((a, b) => a.time - b.time);
-    if (bms.length === 0) {
-      el.innerHTML = '<p class="muted-text">Chưa có mốc đánh dấu nào.</p>';
-      return;
-    }
+    if (bms.length === 0) { el.innerHTML = '<p class="muted-text">Chưa có mốc đánh dấu nào.</p>'; return; }
     bms.forEach((bm) => {
       const div = document.createElement('div');
       div.className = 'bm-item';
       div.innerHTML = `<span class="bm-time">▶ ${formatTime(bm.time)}</span><span class="bm-tag">${escapeHtml(bm.tag)}</span><span style="flex:1">${escapeHtml(bm.note || '')}</span>`;
-      div.onclick = () => {
-        const player = $('audio-player');
-        player.currentTime = bm.time;
-        player.play().catch(() => {});
-      };
+      div.onclick = () => { const p = $('audio-player'); p.currentTime = bm.time; p.play().catch(() => {}); };
       el.appendChild(div);
     });
   }
 
   function renderAiOutput(ai) {
     const out = $('ai-output');
-    if (!ai) {
-      out.innerHTML = '<p class="muted-text">Chưa có kết quả phân tích AI. Bấm "Phân tích Gemini AI" khi có mạng.</p>';
-      return;
-    }
-    const rows = (ai.de_xuat_mua || []).map((d) => `
-      <tr><td><strong>${escapeHtml(d.ten_thiet_bi)}</strong></td><td>${escapeHtml(d.so_luong || '—')}</td><td>${escapeHtml(d.ly_do_ghi_chu || '')}</td></tr>`
-    ).join('');
-
+    if (!ai) { out.innerHTML = '<p class="muted-text">Chưa có kết quả phân tích AI.</p>'; return; }
+    const rows = (ai.de_xuat_mua || []).map((d) => `<tr><td><strong>${escapeHtml(d.ten_thiet_bi)}</strong></td><td>${escapeHtml(d.so_luong || '—')}</td><td>${escapeHtml(d.ly_do_ghi_chu || '')}</td></tr>`).join('');
     out.innerHTML = `
-      <div class="ai-block"><h5>1. Thực trạng thiết bị & nhân lực</h5><div>${escapeHtml(ai.thuc_trang || 'Không có thông tin')}</div></div>
-      <div class="ai-block"><h5>2. Danh mục thiết bị đơn vị đề xuất</h5>${rows ? `<table class="ai-table"><thead><tr><th>Thiết bị</th><th>SL</th><th>Lý do / Yêu cầu</th></tr></thead><tbody>${rows}</tbody></table>` : '<div>Không ghi nhận đề xuất mua mới cụ thể.</div>'}</div>
-      <div class="ai-block"><h5>3. Hạ tầng, ngân sách & lưu ý khác</h5><div>${escapeHtml(ai.ha_tang_luu_y || 'Không có thông tin')}</div></div>
+      <div class="ai-block"><h5>1. Thực trạng</h5><div>${escapeHtml(ai.thuc_trang || '')}</div></div>
+      <div class="ai-block"><h5>2. Đề xuất mua</h5>${rows ? `<table class="ai-table"><thead><tr><th>Thiết bị</th><th>SL</th><th>Lý do</th></tr></thead><tbody>${rows}</tbody></table>` : '<div>Không có</div>'}</div>
+      <div class="ai-block"><h5>3. Hạ tầng & lưu ý</h5><div>${escapeHtml(ai.ha_tang_luu_y || '')}</div></div>
       <div class="ai-block"><h5>4. Gỡ băng chi tiết</h5><div>${escapeHtml(ai.go_bang || '')}</div></div>
     `;
   }
 
-  // ==================== GEMINI AUDIO API ====================
-  function getSettings() {
-    return {
-      apiKey: localStorage.getItem('med_gemini_key') || '',
-      model: localStorage.getItem('med_gemini_model') || 'gemini-2.5-flash',
-      vocab: localStorage.getItem('med_gemini_vocab') || DEFAULT_MEDICAL_VOCAB
-    };
-  }
-
-  function blobToBase64(blob) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result.split(',')[1]);
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-  }
-
   async function uploadToGeminiFilesAPI(blob, mimeType, apiKey, displayName) {
-    const startRes = await fetch(
-      `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: {
-          'X-Goog-Upload-Protocol': 'resumable',
-          'X-Goog-Upload-Command': 'start',
-          'X-Goog-Upload-Header-Content-Length': String(blob.size),
-          'X-Goog-Upload-Header-Content-Type': mimeType,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ file: { display_name: displayName } })
-      }
-    );
-    if (!startRes.ok) throw new Error('Không khởi tạo được phiên tải file lên Gemini');
-    const uploadUrl = startRes.headers.get('x-goog-upload-url');
-
-    const upRes = await fetch(uploadUrl, {
+    const startRes = await fetch(`https://generativelanguage.googleapis.com/upload/v1beta/files?key=${encodeURIComponent(apiKey)}`, {
+      method: 'POST',
+      headers: {
+        'X-Goog-Upload-Protocol': 'resumable', 'X-Goog-Upload-Command': 'start',
+        'X-Goog-Upload-Header-Content-Length': String(blob.size),
+        'X-Goog-Upload-Header-Content-Type': mimeType, 'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ file: { display_name: displayName } })
+    });
+    if (!startRes.ok) throw new Error('Không khởi tạo được tải file lên Gemini');
+    const upRes = await fetch(startRes.headers.get('x-goog-upload-url'), {
       method: 'POST',
       headers: { 'Content-Length': String(blob.size), 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' },
       body: blob
     });
-    if (!upRes.ok) throw new Error('Tải file âm thanh lên Gemini thất bại');
+    if (!upRes.ok) throw new Error('Tải file lên Gemini thất bại');
     let fileObj = (await upRes.json()).file;
-
     for (let i = 0; i < 20 && fileObj.state === 'PROCESSING'; i++) {
       await new Promise((r) => setTimeout(r, 2000));
       const checkRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileObj.name}?key=${encodeURIComponent(apiKey)}`);
@@ -972,7 +1092,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     return fileObj.uri;
   }
 
-  async function runGeminiAnalysis() {
+  async function runGeminiAudioAnalysis() {
     const { apiKey, model, vocab } = getSettings();
     if (!apiKey) { showToast('Vui lòng nhập Gemini API Key trong Cài đặt ⚙️'); return; }
     const au = await dbGet('audios', state.currentAudioId);
@@ -988,71 +1108,57 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       let audioPart;
       if (au.blob.size <= 12 * 1024 * 1024) {
         statusEl.textContent = 'Đang gửi âm thanh tới Gemini...';
-        audioPart = { inline_data: { mime_type: mimeType, data: await blobToBase64(au.blob) } };
+        const dataUrl = await blobToDataUrl(au.blob);
+        audioPart = { inline_data: { mime_type: mimeType, data: dataUrl.split(',')[1] } };
       } else {
         statusEl.textContent = 'Đang tải file lớn lên Gemini Files API...';
         audioPart = { file_data: { mime_type: mimeType, file_uri: await uploadToGeminiFilesAPI(au.blob, mimeType, apiKey, au.title) } };
       }
 
-      statusEl.textContent = 'AI đang gỡ băng và lọc danh mục thiết bị y tế...';
+      statusEl.textContent = 'AI đang gỡ băng & tóm tắt đề xuất y tế...';
       const bmText = (au.bookmarks || []).length
-        ? '\nCác mốc thời gian quan trọng đã đánh dấu:\n' + au.bookmarks.map((b) => `- [${formatTime(b.time)}] ${b.tag}: ${b.note || ''}`).join('\n')
+        ? '\nCác mốc đánh dấu:\n' + au.bookmarks.map((b) => `- [${formatTime(b.time)}] ${b.tag}: ${b.note || ''}`).join('\n')
         : '';
 
-      const prompt = `Bạn là trợ lý kỹ thuật khảo sát thiết bị y tế tại bệnh viện và bệnh xá Việt Nam.
-Hãy nghe kỹ bản ghi âm và chú ý các thuật ngữ chuyên ngành sau:
-${vocab}
-${bmText}
-Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
+      const prompt = `Bạn là trợ lý khảo sát thiết bị y tế. Thuật ngữ cần chú ý: ${vocab}${bmText}
+Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
 {
-  "thuc_trang": "Tóm tắt thực trạng máy móc hiện có, tình trạng hỏng hóc, thiếu vật tư và nhân lực",
-  "de_xuat_mua": [{ "ten_thiet_bi": "Tên thiết bị", "so_luong": "Số lượng", "ly_do_ghi_chu": "Yêu cầu / Lý do" }],
-  "ha_tang_luu_y": "Vấn đề về diện tích phòng, nguồn điện, kế hoạch 3-5 năm, ngân sách",
-  "go_bang": "Bản gỡ băng đầy đủ cuộc trao đổi"
+  "thuc_trang": "Thực trạng máy móc & nhân lực",
+  "de_xuat_mua": [{ "ten_thiet_bi": "Tên máy", "so_luong": "SL", "ly_do_ghi_chu": "Lý do" }],
+  "ha_tang_luu_y": "Hạ tầng, nguồn điện, kế hoạch",
+  "go_bang": "Bản gỡ băng chi tiết"
 }`;
 
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [audioPart, { text: prompt }] }],
-            generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
-          })
-        }
-      );
-
-      if (!res.ok) throw new Error(`Lỗi API (${res.status}): ${(await res.text()).slice(0, 180)}`);
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [audioPart, { text: prompt }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } })
+      });
+      if (!res.ok) throw new Error(`Lỗi API (${res.status})`);
       const data = await res.json();
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
       const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-
       let parsed;
-      try { parsed = JSON.parse(cleaned); }
-      catch (_) { parsed = { thuc_trang: 'Xem gỡ băng', de_xuat_mua: [], ha_tang_luu_y: '', go_bang: rawText }; }
+      try { parsed = JSON.parse(cleaned); } catch (_) { parsed = { thuc_trang: '', de_xuat_mua: [], ha_tang_luu_y: '', go_bang: rawText }; }
 
       au.aiResult = parsed;
       await dbPut('audios', au);
       renderAiOutput(parsed);
       renderAudios();
       statusEl.textContent = 'Hoàn tất phân tích AI!';
-      showToast('Đã phân tích & lưu kết quả AI!');
+      showToast('Đã phân tích & lưu kết quả!');
     } catch (err) {
       statusEl.textContent = 'Lỗi: ' + err.message;
-      showToast('Phân tích AI thất bại');
-    } finally {
-      btn.disabled = false;
-    }
+    } finally { btn.disabled = false; }
   }
 
-  // ==================== XUẤT ZIP + EXCEL (5 SHEET) + MARKDOWN ====================
+  // ==================== XUẤT ZIP (CÂY THƯ MỤC: KHOA_PHONG / TEN_MAY / ANH) ====================
   async function buildExportZipBlob() {
     if (typeof JSZip === 'undefined' || typeof XLSX === 'undefined') {
       throw new Error('Thư viện xuất file chưa sẵn sàng.');
     }
 
     const sv = state.currentSurvey;
+    const devices = await dbGetByIndex('devices', 'surveyId', sv.id);
     const photos = await dbGetByIndex('photos', 'surveyId', sv.id);
     const audios = await dbGetByIndex('audios', 'surveyId', sv.id);
 
@@ -1060,34 +1166,64 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     const safeUnit = sanitizeFileName(sv.name);
     const root = zip.folder(`${safeUnit}_${sv.date || todayStr()}`);
 
-    const photoFolder = root.folder('Anh_KhoaPhong');
+    const photoRoot = root.folder('Anh_KhoaPhong');
     const equipRows = [];
     const infraRows = [];
 
     for (const rm of sv.rooms || []) {
-      const rmPhotos = photos.filter((p) => p.roomId === rm.id).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-      const rmFolder = photoFolder.folder(sanitizeFileName(rm.name));
+      const rmFolder = photoRoot.folder(sanitizeFileName(rm.name));
+      const rmDevices = devices.filter((d) => d.roomId === rm.id);
+      const rmLegacyPhotos = photos.filter((p) => p.roomId === rm.id && !p.deviceId);
 
       const infraObj = rm.infra || {};
       const infraPassed = Object.keys(INFRA_LABELS).filter((k) => infraObj[k]).map((k) => INFRA_LABELS[k]).join(', ');
       infraRows.push({
         'Khoa / Phòng': rm.name,
-        'Trạng thái khảo sát': rm.done ? 'Đã xong' : 'Chưa xong',
-        'Số lượng ảnh': rmPhotos.length,
+        'Trạng thái': rm.done ? 'Đã xong' : 'Chưa xong',
+        'Số thiết bị': rmDevices.length,
         'Hạ tầng đạt': infraPassed,
-        'Ghi chú hạ tầng / Nhu cầu phòng': rm.infraNote || ''
+        'Ghi chú hạ tầng': rm.infraNote || ''
       });
 
-      for (const ph of rmPhotos) {
-        rmFolder.file(ph.fileName, ph.blob);
+      // Đóng gói từng thư mục máy bên trong thư mục phòng
+      for (const dev of rmDevices) {
+        const devPhotos = photos.filter((p) => p.deviceId === dev.id).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+        const devFolder = rmFolder.folder(sanitizeFileName(dev.name));
+        const fileNames = [];
+
+        for (let i = 0; i < devPhotos.length; i++) {
+          const ph = devPhotos[i];
+          const dataUrl = await ensurePhotoDataUrl(ph);
+          const { base64 } = dataUrlToBase64Parts(dataUrl);
+          const fname = `${sanitizeFileName(dev.name)}_${String(i + 1).padStart(2, '0')}.jpg`;
+          if (base64) devFolder.file(fname, base64, { base64: true });
+          fileNames.push(fname);
+        }
+
         equipRows.push({
           'Khoa / Phòng': rm.name,
-          'Tên file ảnh': ph.fileName,
-          'Tên máy / Model': ph.model || '',
+          'Tên máy / Model': dev.name,
+          'Số Serial': dev.serial || '',
+          'Tình trạng': STATUS_LABELS[dev.status] || 'Đang dùng tốt',
+          'Ghi chú': dev.note || '',
+          'Số ảnh': devPhotos.length,
+          'Thư mục / File ảnh': `${sanitizeFileName(rm.name)}/${sanitizeFileName(dev.name)} (${fileNames.join(', ')})`
+        });
+      }
+
+      // Ảnh lẻ (nếu có từ phiên bản cũ)
+      for (const ph of rmLegacyPhotos) {
+        const dataUrl = await ensurePhotoDataUrl(ph);
+        const { base64 } = dataUrlToBase64Parts(dataUrl);
+        if (base64) rmFolder.file(ph.fileName, base64, { base64: true });
+        equipRows.push({
+          'Khoa / Phòng': rm.name,
+          'Tên máy / Model': ph.model || '(Ảnh lẻ)',
           'Số Serial': ph.serial || '',
           'Tình trạng': STATUS_LABELS[ph.status] || 'Đang dùng tốt',
           'Ghi chú': ph.note || '',
-          'Thời gian chụp': new Date(ph.createdAt).toLocaleString('vi-VN')
+          'Số ảnh': 1,
+          'Thư mục / File ảnh': `${sanitizeFileName(rm.name)}/${ph.fileName}`
         });
       }
     }
@@ -1095,13 +1231,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     const audioFolder = root.folder('GhiAm');
     const proposalRows = [];
     const audioSummaryRows = [];
-    let mdContent = `# BÁO CÁO KHẢO SÁT THIẾT BỊ Y TẾ\n\n- **Đơn vị:** ${sv.name}\n- **Ngày khảo sát:** ${sv.date || ''}\n- **Đầu mối:** ${sv.contactName || ''} (${sv.contactPhone || ''})\n- **Quy mô:** ${sv.scaleInfo || ''}\n- **Ghi chú chung:** ${sv.notes || ''}\n\n## Hạ tầng các khoa/phòng\n`;
-    infraRows.forEach((r) => {
-      if (r['Hạ tầng đạt'] || r['Ghi chú hạ tầng / Nhu cầu phòng']) {
-        mdContent += `- **${r['Khoa / Phòng']}** (${r['Trạng thái khảo sát']}): ${r['Hạ tầng đạt']}${r['Ghi chú hạ tầng / Nhu cầu phòng'] ? ' — ' + r['Ghi chú hạ tầng / Nhu cầu phòng'] : ''}\n`;
-      }
-    });
-    mdContent += `\n---\n\n`;
+    let mdContent = `# BÁO CÁO KHẢO SÁT THIẾT BỊ Y TẾ\n\n- **Đơn vị:** ${sv.name}\n- **Ngày khảo sát:** ${sv.date || ''}\n- **Đầu mối:** ${sv.contactName || ''} (${sv.contactPhone || ''})\n- **Quy mô:** ${sv.scaleInfo || ''}\n- **Ghi chú chung:** ${sv.notes || ''}\n\n`;
 
     for (let i = 0; i < audios.length; i++) {
       const au = audios[i];
@@ -1111,41 +1241,37 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
 
       const bmLines = (au.bookmarks || []).map((b) => `[${formatTime(b.time)}] (${b.tag}) ${b.note || ''}`).join('\n');
       (au.bookmarks || []).filter((b) => b.tag === 'Đề xuất mua').forEach((b) => {
-        proposalRows.push({ 'Nguồn': `Bookmark [${formatTime(b.time)}] - ${au.title}`, 'Thiết bị đề xuất': b.note || '(Nghe lại)', 'Số lượng': '', 'Lý do / Ghi chú': '' });
+        proposalRows.push({ 'Nguồn': `Bookmark [${formatTime(b.time)}]`, 'Thiết bị đề xuất': b.note || '(Nghe lại)', 'Số lượng': '', 'Lý do': '' });
       });
       if (au.aiResult && Array.isArray(au.aiResult.de_xuat_mua)) {
         au.aiResult.de_xuat_mua.forEach((d) => {
-          proposalRows.push({ 'Nguồn': `AI - ${au.title}`, 'Thiết bị đề xuất': d.ten_thiet_bi || '', 'Số lượng': d.so_luong || '', 'Lý do / Ghi chú': d.ly_do_ghi_chu || '' });
+          proposalRows.push({ 'Nguồn': `AI - ${au.title}`, 'Thiết bị đề xuất': d.ten_thiet_bi || '', 'Số lượng': d.so_luong || '', 'Lý do': d.ly_do_ghi_chu || '' });
         });
       }
-
       audioSummaryRows.push({
-        'Tên bản ghi': au.title, 'File âm thanh': auFileName, 'Các mốc đánh dấu': bmLines,
-        'Thực trạng (AI)': au.aiResult?.thuc_trang || '', 'Hạ tầng & Lưu ý (AI)': au.aiResult?.ha_tang_luu_y || ''
+        'Tên bản ghi': au.title, 'File': auFileName, 'Bookmark': bmLines,
+        'Thực trạng (AI)': au.aiResult?.thuc_trang || '', 'Hạ tầng (AI)': au.aiResult?.ha_tang_luu_y || ''
       });
-
-      mdContent += `## Ghi âm ${i + 1}: ${au.title} (${auFileName})\n\n`;
-      if (bmLines) mdContent += `### Các mốc đánh dấu\n${bmLines.split('\n').map((l) => `- ${l}`).join('\n')}\n\n`;
+      mdContent += `## Ghi âm ${i + 1}: ${au.title}\n\n`;
       if (au.aiResult) {
-        mdContent += `### 1. Thực trạng\n${au.aiResult.thuc_trang || ''}\n\n### 2. Đề xuất đầu tư\n`;
-        (au.aiResult.de_xuat_mua || []).forEach((d) => { mdContent += `- **${d.ten_thiet_bi}** (SL: ${d.so_luong || '—'}): ${d.ly_do_ghi_chu || ''}\n`; });
-        mdContent += `\n### 3. Hạ tầng & Lưu ý\n${au.aiResult.ha_tang_luu_y || ''}\n\n### 4. Gỡ băng chi tiết\n${au.aiResult.go_bang || ''}\n\n---\n\n`;
+        mdContent += `### Thực trạng\n${au.aiResult.thuc_trang || ''}\n\n### Đề xuất\n` +
+          (au.aiResult.de_xuat_mua || []).map((d) => `- **${d.ten_thiet_bi}** (${d.so_luong || '—'}): ${d.ly_do_ghi_chu || ''}`).join('\n') +
+          `\n\n### Gỡ băng\n${au.aiResult.go_bang || ''}\n\n---\n\n`;
       }
     }
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([
-      { 'Hạng mục': 'Đơn vị khảo sát', 'Nội dung': sv.name },
+      { 'Hạng mục': 'Đơn vị', 'Nội dung': sv.name },
       { 'Hạng mục': 'Ngày khảo sát', 'Nội dung': sv.date || '' },
-      { 'Hạng mục': 'Người phụ trách', 'Nội dung': sv.contactName || '' },
-      { 'Hạng mục': 'Số điện thoại', 'Nội dung': sv.contactPhone || '' },
+      { 'Hạng mục': 'Đầu mối', 'Nội dung': `${sv.contactName || ''} ${sv.contactPhone || ''}` },
       { 'Hạng mục': 'Quy mô', 'Nội dung': sv.scaleInfo || '' },
-      { 'Hạng mục': 'Ghi chú chung', 'Nội dung': sv.notes || '' },
       { 'Hạng mục': 'Tổng số phòng', 'Nội dung': (sv.rooms || []).length },
+      { 'Hạng mục': 'Tổng số thiết bị', 'Nội dung': devices.length },
       { 'Hạng mục': 'Tổng số ảnh', 'Nội dung': photos.length }
     ]), 'ThongTinChung');
 
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(equipRows.length ? equipRows : [{ 'Thông báo': 'Chưa có ảnh' }]), 'DanhSachThietBi_Anh');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(equipRows.length ? equipRows : [{ 'Thông báo': 'Chưa có thiết bị' }]), 'DanhSachThietBi');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(infraRows.length ? infraRows : [{ 'Thông báo': 'Chưa có phòng' }]), 'HaTang_KhoaPhong');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(proposalRows.length ? proposalRows : [{ 'Thông báo': 'Chưa có đề xuất' }]), 'DeXuatMuaSam');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(audioSummaryRows.length ? audioSummaryRows : [{ 'Thông báo': 'Chưa có ghi âm' }]), 'GhiAm_TomTat');
@@ -1162,13 +1288,13 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
   async function handleExport(mode) {
     const prog = $('export-progress');
     prog.classList.remove('hidden');
-    prog.textContent = 'Đang nén ảnh, file ghi âm và tạo bảng Excel...';
+    prog.textContent = 'Đang đóng gói cây thư mục Phòng / Máy / Ảnh và Excel...';
     try {
       const { zipBlob, zipName } = await buildExportZipBlob();
       if (mode === 'share' && navigator.canShare) {
         const file = new File([zipBlob], zipName, { type: 'application/zip' });
         if (navigator.canShare({ files: [file] })) {
-          await navigator.share({ title: zipName, text: `Hồ sơ khảo sát ${state.currentSurvey.name}`, files: [file] });
+          await navigator.share({ title: zipName, files: [file] });
           prog.classList.add('hidden');
           closeModal('modal-export');
           return;
@@ -1181,10 +1307,8 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       setTimeout(() => URL.revokeObjectURL(url), 5000);
       prog.classList.add('hidden');
       closeModal('modal-export');
-      showToast('Đã xuất xong file ' + zipName);
-    } catch (err) {
-      prog.textContent = 'Lỗi xuất dữ liệu: ' + err.message;
-    }
+      showToast('Đã xuất xong ' + zipName);
+    } catch (err) { prog.textContent = 'Lỗi xuất dữ liệu: ' + err.message; }
   }
 
   // ==================== GẮN SỰ KIỆN & KHỞI CHẠY ====================
@@ -1202,7 +1326,6 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       };
     });
 
-    // Bộ lọc phòng
     document.querySelectorAll('.filter-chip').forEach((btn) => {
       btn.onclick = () => {
         document.querySelectorAll('.filter-chip').forEach((b) => b.classList.remove('active'));
@@ -1211,15 +1334,6 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
         renderRooms();
       };
     });
-
-    // Chụp nhanh từ danh sách Khoa/Phòng
-    $('input-quick-camera').onchange = async (e) => {
-      if (e.target.files.length && state.quickCamRoomId) {
-        await handlePhotoFiles(e.target.files, state.quickCamRoomId, '', 'good');
-      }
-      e.target.value = '';
-      state.quickCamRoomId = null;
-    };
 
     // Điều hướng
     $('btn-open-settings').onclick = () => {
@@ -1233,8 +1347,9 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     $('btn-back-from-settings').onclick = () => switchView('view-surveys');
     $('btn-back-surveys').onclick = () => { renderSurveys(); switchView('view-surveys'); };
     $('btn-back-detail').onclick = () => { renderRooms(); switchView('view-detail'); };
+    $('btn-back-room').onclick = () => { renderRoomDevices(); switchView('view-room'); };
 
-    // Tạo hồ sơ
+    // Tạo & Sửa hồ sơ
     $('btn-new-survey').onclick = () => {
       $('form-new-survey').reset();
       $('new-survey-date').value = todayStr();
@@ -1245,40 +1360,30 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       const tplKey = $('new-survey-template').value;
       const rooms = (ROOM_TEMPLATES[tplKey] || []).map((name) => ({ id: uid(), name, done: false, infra: {}, infraNote: '' }));
       const sv = {
-        id: uid(),
-        name: $('new-survey-name').value.trim(),
-        date: $('new-survey-date').value || todayStr(),
-        contactName: $('new-survey-contact').value.trim(),
-        contactPhone: $('new-survey-phone').value.trim(),
-        scaleInfo: $('new-survey-scale').value.trim(),
-        notes: '',
-        rooms,
-        createdAt: Date.now()
+        id: uid(), name: $('new-survey-name').value.trim(), date: $('new-survey-date').value || todayStr(),
+        contactName: $('new-survey-contact').value.trim(), contactPhone: $('new-survey-phone').value.trim(),
+        scaleInfo: $('new-survey-scale').value.trim(), notes: '', rooms, createdAt: Date.now()
       };
       await dbPut('surveys', sv);
       closeModal('modal-survey');
       await openSurveyDetail(sv.id);
-      showToast('Đã tạo hồ sơ & thư mục khoa/phòng!');
+      showToast('Đã tạo hồ sơ!');
     };
-
     $('form-edit-info').onsubmit = async (e) => {
       e.preventDefault();
       const sv = state.currentSurvey;
-      sv.name = $('info-name').value.trim();
-      sv.date = $('info-date').value;
-      sv.contactName = $('info-contact-name').value.trim();
-      sv.contactPhone = $('info-contact-phone').value.trim();
-      sv.scaleInfo = $('info-scale').value.trim();
-      sv.notes = $('info-notes').value.trim();
+      sv.name = $('info-name').value.trim(); sv.date = $('info-date').value;
+      sv.contactName = $('info-contact-name').value.trim(); sv.contactPhone = $('info-contact-phone').value.trim();
+      sv.scaleInfo = $('info-scale').value.trim(); sv.notes = $('info-notes').value.trim();
       await dbPut('surveys', sv);
       $('detail-title').textContent = sv.name;
       $('detail-subtitle').textContent = `Ngày ${sv.date}${sv.contactName ? ' · ' + sv.contactName : ''}`;
       showToast('Đã lưu thông tin đơn vị');
     };
-
     $('btn-delete-survey').onclick = async () => {
-      if (!confirm('Xóa vĩnh viễn hồ sơ này cùng toàn bộ ảnh và ghi âm?')) return;
+      if (!confirm('Xóa vĩnh viễn hồ sơ này cùng toàn bộ phòng, máy, ảnh và ghi âm?')) return;
       const sid = state.currentSurvey.id;
+      for (const d of await dbGetByIndex('devices', 'surveyId', sid)) await dbDelete('devices', d.id);
       for (const p of await dbGetByIndex('photos', 'surveyId', sid)) await dbDelete('photos', p.id);
       for (const a of await dbGetByIndex('audios', 'surveyId', sid)) await dbDelete('audios', a.id);
       await dbDelete('surveys', sid);
@@ -1288,11 +1393,12 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       showToast('Đã xóa hồ sơ');
     };
 
-    // Phòng
+    // Thêm / Sửa phòng + AI đọc biển cửa phòng
     $('btn-add-room').onclick = () => {
       state.editingRoomId = null;
       $('modal-room-title').textContent = 'Thêm khoa / phòng mới';
       $('input-room-name').value = '';
+      $('ai-room-sign-status').classList.add('hidden');
       $('btn-delete-room').classList.add('hidden');
       openModal('modal-room');
     };
@@ -1302,16 +1408,28 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       state.editingRoomId = rm.id;
       $('modal-room-title').textContent = 'Đổi tên / Xóa phòng';
       $('input-room-name').value = rm.name;
+      $('ai-room-sign-status').classList.add('hidden');
       $('btn-delete-room').classList.remove('hidden');
       openModal('modal-room');
     };
-    $('btn-toggle-room-done').onclick = async () => {
-      const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
-      if (!rm) return;
-      rm.done = !rm.done;
-      await dbPut('surveys', state.currentSurvey);
-      updateRoomDoneHeaderBtn(rm);
-      showToast(rm.done ? 'Đã đánh dấu xong phòng!' : 'Đã bỏ đánh dấu xong');
+    $('input-ai-room-sign').onchange = async (e) => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      const st = $('ai-room-sign-status');
+      st.classList.remove('hidden');
+      st.textContent = '✨ AI đang đọc biển tên phòng...';
+      try {
+        const dataUrl = await compressImageToDataUrl(file);
+        const res = await aiReadRoomSign(dataUrl);
+        if (res.room_name) {
+          $('input-room-name').value = res.room_name;
+          showToast('AI đã điền: ' + res.room_name);
+        }
+        st.classList.add('hidden');
+      } catch (err) {
+        st.textContent = 'Lỗi AI: ' + err.message;
+      }
     };
     $('form-room').onsubmit = async (e) => {
       e.preventDefault();
@@ -1321,18 +1439,18 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
         const rm = state.currentSurvey.rooms.find((r) => r.id === state.editingRoomId);
         if (rm) rm.name = name;
         $('room-view-title').textContent = name;
-        renderDeviceSuggestions(name);
       } else {
         state.currentSurvey.rooms.push({ id: uid(), name, done: false, infra: {}, infraNote: '' });
       }
       await dbPut('surveys', state.currentSurvey);
       closeModal('modal-room');
       await renderRooms();
-      showToast('Đã cập nhật phòng');
+      showToast('Đã lưu phòng');
     };
     $('btn-delete-room').onclick = async () => {
-      if (!confirm('Xóa phòng này và toàn bộ ảnh bên trong?')) return;
+      if (!confirm('Xóa phòng này cùng toàn bộ thư mục máy và ảnh bên trong?')) return;
       const rid = state.editingRoomId;
+      for (const d of await dbGetByIndex('devices', 'roomId', rid)) await dbDelete('devices', d.id);
       for (const p of await dbGetByIndex('photos', 'roomId', rid)) await dbDelete('photos', p.id);
       state.currentSurvey.rooms = state.currentSurvey.rooms.filter((r) => r.id !== rid);
       await dbPut('surveys', state.currentSurvey);
@@ -1341,27 +1459,16 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       switchView('view-detail');
       showToast('Đã xóa phòng');
     };
-
-    // Auto-fill tên máy & trạng thái mặc định trong phòng
-    $('active-device-input').oninput = (e) => {
-      state.activeDeviceName = e.target.value.trim();
-      const rm = state.currentSurvey?.rooms.find((r) => r.id === state.currentRoomId);
-      if (rm) renderDeviceSuggestions(rm.name);
+    $('btn-toggle-room-done').onclick = async () => {
+      const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
+      if (!rm) return;
+      rm.done = !rm.done;
+      await dbPut('surveys', state.currentSurvey);
+      updateRoomDoneHeaderBtn(rm);
+      showToast(rm.done ? 'Đã đánh dấu xong phòng!' : 'Đã bỏ đánh dấu xong');
     };
-    $('btn-clear-active-device').onclick = () => {
-      state.activeDeviceName = '';
-      $('active-device-input').value = '';
-      const rm = state.currentSurvey?.rooms.find((r) => r.id === state.currentRoomId);
-      if (rm) renderDeviceSuggestions(rm.name);
-    };
-    document.querySelectorAll('[data-def-st]').forEach((btn) => {
-      btn.onclick = () => {
-        state.defaultPhotoStatus = btn.dataset.defSt;
-        updateDefaultStatusUI();
-      };
-    });
 
-    // Checklist hạ tầng phòng
+    // Hạ tầng phòng
     document.querySelectorAll('#infra-checks .infra-chip').forEach((btn) => {
       btn.onclick = async () => {
         const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
@@ -1378,80 +1485,178 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       if (!rm) return;
       rm.infraNote = e.target.value;
       clearTimeout(infraTimer);
-      infraTimer = setTimeout(async () => {
-        await dbPut('surveys', state.currentSurvey);
-        renderRoomInfra(rm);
-      }, 400);
+      infraTimer = setTimeout(async () => { await dbPut('surveys', state.currentSurvey); renderRoomInfra(rm); }, 400);
     };
 
-    // Nút micro nói thành chữ
-    $('btn-mic-active-device').onclick = (e) => startVoiceInput('active-device-input', e.currentTarget);
-    $('btn-mic-infra').onclick = (e) => startVoiceInput('room-infra-note', e.currentTarget);
-    $('btn-mic-photo-model').onclick = (e) => startVoiceInput('photo-model', e.currentTarget);
-    $('btn-mic-photo-note').onclick = (e) => startVoiceInput('photo-note', e.currentTarget);
+    // Thêm / Sửa Thư mục Máy + AI chụp tem máy
+    $('btn-add-device').onclick = () => openDeviceModal(null);
+    $('btn-edit-device-menu').onclick = () => openDeviceModal(state.currentDevice);
+    $('input-ai-quick-device').onchange = async (e) => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (file) await handleQuickAiCreateDevice(file);
+    };
+    $('input-quick-device-cam').onchange = async (e) => {
+      if (e.target.files.length && state.quickCamDeviceId) {
+        await addPhotosToDevice(e.target.files, state.quickCamDeviceId);
+      }
+      e.target.value = '';
+      state.quickCamDeviceId = null;
+    };
 
-    // Chụp ảnh & Thư viện trong phòng (tự động gắn tên máy & trạng thái đang chọn)
-    $('input-camera').onchange = async (e) => {
-      await handlePhotoFiles(e.target.files, null, state.activeDeviceName, state.defaultPhotoStatus);
+    $('input-ai-device-tag').onchange = async (e) => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      const st = $('ai-device-tag-status');
+      st.classList.remove('hidden');
+      st.textContent = '✨ AI đang đọc tên máy, Model & Serial...';
+      try {
+        const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
+        const dataUrl = await compressImageToDataUrl(file);
+        state.pendingDevicePhotoDataUrl = dataUrl;
+        const info = await aiReadDeviceInfo(dataUrl, rm?.name || '');
+        if (info.model) $('dev-name').value = info.model;
+        if (info.serial) $('dev-serial').value = info.serial;
+        if (info.note) $('dev-note').value = info.note;
+        st.classList.add('hidden');
+        showToast('AI đã điền thông tin máy! Bấm Lưu để tạo thư mục.');
+      } catch (err) {
+        st.textContent = 'Lỗi AI: ' + err.message;
+      }
+    };
+
+    document.querySelectorAll('#dev-status-group .status-pill').forEach((b) => {
+      b.onclick = () => setModalDeviceStatus(b.dataset.status);
+    });
+
+    $('form-device').onsubmit = async (e) => {
+      e.preventDefault();
+      const name = $('dev-name').value.trim();
+      if (!name) return;
+      const selSt = document.querySelector('#dev-status-group .status-pill.selected')?.dataset.status || 'good';
+      const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
+
+      if (state.editingDeviceId) {
+        const dev = await dbGet('devices', state.editingDeviceId);
+        if (dev) {
+          dev.name = name;
+          dev.status = selSt;
+          dev.serial = $('dev-serial').value.trim();
+          dev.note = $('dev-note').value.trim();
+          await dbPut('devices', dev);
+          if (state.pendingDevicePhotoDataUrl) {
+            const existing = await dbGetByIndex('photos', 'deviceId', dev.id);
+            await dbPut('photos', {
+              id: uid(), surveyId: dev.surveyId, roomId: dev.roomId, roomName: dev.roomName,
+              deviceId: dev.id, deviceName: dev.name,
+              fileName: `${sanitizeFileName(dev.name)}_${String(existing.length + 1).padStart(2, '0')}.jpg`,
+              dataUrl: state.pendingDevicePhotoDataUrl, note: 'Ảnh tem máy', createdAt: Date.now()
+            });
+          }
+          state.currentDevice = dev;
+          $('device-view-title').textContent = dev.name;
+          renderDeviceSummaryCard(dev);
+          await renderDevicePhotos();
+        }
+        closeModal('modal-device');
+        showToast('Đã cập nhật thư mục máy!');
+      } else {
+        const newDev = {
+          id: uid(), surveyId: state.currentSurvey.id, roomId: rm.id, roomName: rm.name,
+          name, status: selSt, serial: $('dev-serial').value.trim(), note: $('dev-note').value.trim(),
+          createdAt: Date.now()
+        };
+        await dbPut('devices', newDev);
+        if (state.pendingDevicePhotoDataUrl) {
+          await dbPut('photos', {
+            id: uid(), surveyId: newDev.surveyId, roomId: newDev.roomId, roomName: newDev.roomName,
+            deviceId: newDev.id, deviceName: newDev.name,
+            fileName: `${sanitizeFileName(newDev.name)}_01.jpg`,
+            dataUrl: state.pendingDevicePhotoDataUrl, note: 'Ảnh tem máy', createdAt: Date.now()
+          });
+        }
+        closeModal('modal-device');
+        await openDeviceView(newDev.id);
+        showToast('Đã tạo thư mục máy!');
+      }
+      state.pendingDevicePhotoDataUrl = null;
+    };
+
+    $('btn-delete-device').onclick = async () => {
+      if (!confirm('Xóa thư mục máy này và toàn bộ ảnh bên trong?')) return;
+      const did = state.editingDeviceId;
+      for (const p of await dbGetByIndex('photos', 'deviceId', did)) await dbDelete('photos', p.id);
+      await dbDelete('devices', did);
+      state.currentDevice = null;
+      closeModal('modal-device');
+      await renderRoomDevices();
+      switchView('view-room');
+      showToast('Đã xóa thư mục máy');
+    };
+
+    // Trong màn hình chi tiết 1 máy
+    document.querySelectorAll('#device-view-status-row .q-status').forEach((btn) => {
+      btn.onclick = async () => {
+        const dev = state.currentDevice;
+        if (!dev) return;
+        dev.status = btn.dataset.devSt;
+        await dbPut('devices', dev);
+        renderDeviceSummaryCard(dev);
+      };
+    });
+    $('input-device-camera').onchange = async (e) => {
+      await addPhotosToDevice(e.target.files, null);
       e.target.value = '';
     };
-    $('input-gallery').onchange = async (e) => {
-      await handlePhotoFiles(e.target.files, null, state.activeDeviceName, state.defaultPhotoStatus);
+    $('input-device-gallery').onchange = async (e) => {
+      await addPhotosToDevice(e.target.files, null);
       e.target.value = '';
     };
 
-    // AI đọc ảnh hàng loạt & từng ảnh trong modal
-    $('btn-batch-ai-photos').onclick = batchAnalyzeRoomPhotos;
+    // Modal ảnh chi tiết
     $('btn-ai-scan-single').onclick = async () => {
       const ph = await dbGet('photos', state.editingPhotoId);
       if (!ph) return;
       const btn = $('btn-ai-scan-single');
       btn.disabled = true;
-      btn.textContent = '⏳ AI đang đọc ảnh & tem máy...';
+      btn.textContent = '⏳ AI đang đọc tem máy...';
       try {
-        await analyzeSinglePhotoWithAI(ph);
-        $('photo-model').value = ph.model || '';
-        $('photo-serial').value = ph.serial || '';
-        $('photo-note').value = ph.note || '';
-        await renderRoomPhotos();
-        showToast('AI đã tự động điền thông tin!');
+        await runAiUpdateDeviceFromPhoto(ph);
       } catch (err) {
         showToast(err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = '✨ AI tự đọc tên máy, Model & Serial từ ảnh này';
+        btn.textContent = '✨ AI đọc tem ảnh này & cập nhật tên thư mục máy';
       }
     };
-
-    // Modal sửa ảnh
-    document.querySelectorAll('#modal-status-group .status-pill').forEach((btn) => {
-      btn.onclick = () => {
-        document.querySelectorAll('#modal-status-group .status-pill').forEach((b) => b.classList.remove('selected'));
-        btn.classList.add('selected');
-      };
-    });
     $('form-photo-detail').onsubmit = async (e) => {
       e.preventDefault();
       const ph = await dbGet('photos', state.editingPhotoId);
       if (!ph) return;
-      const sel = document.querySelector('#modal-status-group .status-pill.selected');
-      ph.status = sel ? sel.dataset.status : 'good';
-      ph.model = $('photo-model').value.trim();
-      ph.serial = $('photo-serial').value.trim();
       ph.note = $('photo-note').value.trim();
       await dbPut('photos', ph);
       closeModal('modal-photo');
-      await renderRoomPhotos();
-      showToast('Đã lưu thông tin máy');
+      if (state.currentDevice) await renderDevicePhotos();
+      else await renderRoomDevices();
+      showToast('Đã lưu ghi chú ảnh');
     };
     $('btn-delete-photo').onclick = async () => {
       if (!confirm('Xóa ảnh này?')) return;
       await dbDelete('photos', state.editingPhotoId);
       closeModal('modal-photo');
-      await renderRoomPhotos();
+      if (state.currentDevice) await renderDevicePhotos();
+      else await renderRoomDevices();
       updateStorageInfo();
       showToast('Đã xóa ảnh');
     };
+
+    // Nút micro
+    $('btn-mic-room-name').onclick = (e) => startVoiceInput('input-room-name', e.currentTarget);
+    $('btn-mic-infra').onclick = (e) => startVoiceInput('room-infra-note', e.currentTarget);
+    $('btn-mic-dev-name').onclick = (e) => startVoiceInput('dev-name', e.currentTarget);
+    $('btn-mic-dev-note').onclick = (e) => startVoiceInput('dev-note', e.currentTarget);
+    $('btn-mic-photo-note').onclick = (e) => startVoiceInput('photo-note', e.currentTarget);
 
     // Ghi âm & Bookmark
     $('btn-start-record').onclick = startRecording;
@@ -1484,7 +1689,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
         showToast(`Đã lưu mốc tại ${formatTime(t)}`);
       };
     });
-    $('btn-run-ai').onclick = runGeminiAnalysis;
+    $('btn-run-ai').onclick = runGeminiAudioAnalysis;
     $('btn-delete-audio').onclick = async () => {
       if (!confirm('Xóa bản ghi âm này?')) return;
       $('audio-player').pause();
@@ -1499,7 +1704,6 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     $('btn-open-export').onclick = () => { $('export-progress').classList.add('hidden'); openModal('modal-export'); };
     $('btn-export-download').onclick = () => handleExport('download');
     $('btn-export-share').onclick = () => handleExport('share');
-
     $('form-settings').onsubmit = (e) => {
       e.preventDefault();
       localStorage.setItem('med_gemini_key', $('set-api-key').value.trim());
