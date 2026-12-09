@@ -389,8 +389,68 @@
     return {
       apiKey: localStorage.getItem('med_gemini_key') || '',
       model: localStorage.getItem('med_gemini_model') || 'gemini-2.5-flash',
+      groqKey: localStorage.getItem('med_groq_key') || '',
+      groqWhisper: localStorage.getItem('med_groq_whisper') || 'whisper-large-v3-turbo',
+      groqText: localStorage.getItem('med_groq_text') || 'openai/gpt-oss-120b',
       vocab: localStorage.getItem('med_gemini_vocab') || DEFAULT_MEDICAL_VOCAB
     };
+  }
+
+  // Gọi Groq Whisper để gỡ băng âm thanh -> văn bản tiếng Việt
+  async function callGroqWhisper(blob, mimeType, vocabHint = '') {
+    const { groqKey, groqWhisper } = getSettings();
+    if (!groqKey) throw new Error('Chưa nhập Groq API Key');
+
+    const ext = (mimeType || '').includes('webm') ? 'webm'
+      : (mimeType || '').includes('mp3') ? 'mp3'
+      : (mimeType || '').includes('wav') ? 'wav' : 'm4a';
+
+    const fd = new FormData();
+    fd.append('file', blob, `recording.${ext}`);
+    fd.append('model', groqWhisper);
+    fd.append('language', 'vi');
+    fd.append('response_format', 'json');
+    if (vocabHint) fd.append('prompt', vocabHint.slice(0, 400));
+
+    const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${groqKey}` },
+      body: fd
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Lỗi Groq Whisper (${res.status}): ${errText.slice(0, 120)}`);
+    }
+    const data = await res.json();
+    return (data.text || '').trim();
+  }
+
+  // Gọi Groq Text LLM để phân vai, lọc câu thừa hoặc tổng hợp báo cáo
+  async function callGroqChat(promptText, expectJson = false) {
+    const { groqKey, groqText } = getSettings();
+    if (!groqKey) throw new Error('Chưa nhập Groq API Key');
+
+    const body = {
+      model: groqText,
+      messages: [{ role: 'user', content: promptText }],
+      temperature: 0.15
+    };
+    if (expectJson) body.response_format = { type: 'json_object' };
+
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${groqKey}`
+      },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Lỗi Groq Text (${res.status}): ${errText.slice(0, 120)}`);
+    }
+    const data = await res.json();
+    return (data.choices?.[0]?.message?.content || '').trim();
   }
 
   async function callGeminiVisionJSON(dataUrl, promptText) {
@@ -757,10 +817,9 @@
   async function transcribeDeviceVoiceNote(blob, mimeType) {
     const dev = state.currentDevice;
     const st = $('device-voicenote-status');
-    const { apiKey, model, vocab } = getSettings();
+    const { apiKey, model, groqKey, vocab } = getSettings();
 
-    if (!apiKey) {
-      // Lưu tạm vào danh sách Ghi âm của đơn vị nếu chưa có API key
+    if (!groqKey && !apiKey) {
       await dbPut('audios', {
         id: uid(), surveyId: dev.surveyId, title: `Ghi chú máy: ${dev.name}`,
         contextLabel: dev.roomName, blob, mimeType: normalizeAudioMime(mimeType),
@@ -770,6 +829,59 @@
       showToast('Đã lưu Voice Note vào tab Ghi âm');
       return;
     }
+
+    st.classList.remove('hidden');
+    try {
+      let text = '';
+      if (groqKey && blob.size <= 24 * 1024 * 1024) {
+        st.textContent = '⚡ Groq Whisper đang chuyển giọng nói thành chữ...';
+        try {
+          text = await callGroqWhisper(blob, mimeType, `Thiết bị ${dev.name}. ${vocab}`);
+        } catch (groqErr) {
+          if (!apiKey) throw groqErr;
+          st.textContent = 'Groq bận, đang chuyển sang Gemini...';
+        }
+      }
+
+      if (!text && apiKey) {
+        st.textContent = '✨ Gemini đang chuyển giọng nói thành ghi chú máy...';
+        const dataUrl = await blobToDataUrl(blob);
+        const prompt = `Chuyển đoạn ghi âm ngắn về thiết bị y tế "${dev.name}" thành văn bản tiếng Việt sạch sẽ, chỉ giữ tiếng người, bỏ tạp âm. Từ điển: ${vocab}. Chỉ trả về nội dung ghi chú.`;
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ parts: [{ inline_data: { mime_type: normalizeAudioMime(mimeType), data: dataUrl.split(',')[1] } }, { text: prompt }] }],
+              generationConfig: { temperature: 0.1 }
+            })
+          }
+        );
+        if (!res.ok) throw new Error(`Lỗi Gemini (${res.status})`);
+        const data = await res.json();
+        text = (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      }
+
+      if (text) {
+        dev.note = dev.note ? `${dev.note}\n• ${text}` : text;
+        await dbPut('devices', dev);
+        renderDeviceSummaryCard(dev);
+        st.classList.add('hidden');
+        showToast('Đã tự điền ghi chú máy!');
+      } else {
+        st.textContent = 'Không nghe thấy lời nói rõ ràng trong bản ghi.';
+      }
+    } catch (err) {
+      await dbPut('audios', {
+        id: uid(), surveyId: dev.surveyId, title: `Ghi chú máy: ${dev.name}`,
+        contextLabel: dev.roomName, blob, mimeType: normalizeAudioMime(mimeType),
+        duration: 0, bookmarks: [], aiResult: null, createdAt: Date.now()
+      });
+      st.textContent = 'Lỗi mạng/API -> Đã lưu dự phòng vào tab Ghi âm & AI.';
+      showToast('Đã lưu dự phòng vào tab Ghi âm');
+    }
+  }
 
     st.classList.remove('hidden');
     st.textContent = '✨ AI đang lọc tiếng người và chuyển thành ghi chú máy...';
@@ -1266,8 +1378,11 @@ Chỉ trả về nội dung văn bản ghi chú, không thêm lời dẫn.`;
   }
 
   async function runGeminiAudioAnalysis() {
-    const { apiKey, model, vocab } = getSettings();
-    if (!apiKey) { showToast('Vui lòng nhập Gemini API Key trong Cài đặt ⚙️'); return; }
+    const { apiKey, model, groqKey, vocab } = getSettings();
+    if (!groqKey && !apiKey) {
+      showToast('Vui lòng nhập Groq API Key hoặc Gemini API Key trong Cài đặt ⚙️');
+      return;
+    }
     const au = await dbGet('audios', state.currentAudioId);
     if (!au) return;
 
@@ -1276,32 +1391,11 @@ Chỉ trả về nội dung văn bản ghi chú, không thêm lời dẫn.`;
     btn.disabled = true;
     statusEl.classList.remove('hidden');
 
-    try {
-      const mimeType = normalizeAudioMime(au.mimeType, au.title);
-      let audioPart;
-      if (au.blob.size <= 12 * 1024 * 1024) {
-        statusEl.textContent = 'Đang gửi âm thanh tới Gemini...';
-        const dataUrl = await blobToDataUrl(au.blob);
-        audioPart = { inline_data: { mime_type: mimeType, data: dataUrl.split(',')[1] } };
-      } else {
-        statusEl.textContent = 'Đang tải file lớn lên Gemini Files API...';
-        audioPart = { file_data: { mime_type: mimeType, file_uri: await uploadToGeminiFilesAPI(au.blob, mimeType, apiKey, au.title) } };
-      }
+    const bmText = (au.bookmarks || []).length
+      ? '\nCác mốc quan trọng đã đánh dấu:\n' + au.bookmarks.map((b) => `- [${formatTime(b.time)}] ${b.tag}: ${b.note || ''}`).join('\n')
+      : '';
 
-      statusEl.textContent = 'AI đang lọc tạp âm và gỡ băng đầy đủ cuộc trò chuyện...';
-      const bmText = (au.bookmarks || []).length
-        ? '\nCác mốc quan trọng đã đánh dấu:\n' + au.bookmarks.map((b) => `- [${formatTime(b.time)}] ${b.tag}: ${b.note || ''}`).join('\n')
-        : '';
-
-      const prompt = `Bạn là chuyên gia kỹ thuật khảo sát thiết bị y tế tại Việt Nam. Bối cảnh bản ghi: "${au.contextLabel || 'Khảo sát chung'}".
-Từ điển chuyên ngành cần nhận diện chính xác: ${vocab}${bmText}
-
-YÊU CẦU QUAN TRỌNG CHO PHẦN GỠ BĂNG ("go_bang"):
-1. Ghi lại ĐẦY ĐỦ, CHI TIẾT toàn bộ nội dung lời nói của con người trong cuộc trò chuyện, KHÔNG tóm tắt lược bỏ ý.
-2. CHỈ ghi tiếng người nói; BỎ QUA HOÀN TOÀN mọi tạp âm, tiếng ồn nền, tiếng máy móc, tiếng bước chân, tiếng đóng cửa, tiếng sột soạt, tiếng ho/hắng giọng, từ đệm vô nghĩa hoặc khoảng lặng.
-3. Phân vai rõ ràng theo từng lượt nói xuống dòng (VD: "[Người khảo sát]: ..." và "[Đơn vị / Bác sĩ]: ...").
-
-Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
+    const jsonSchemaPrompt = `Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
 {
   "thuc_trang": "Tóm tắt thực trạng thiết bị hiện có, hỏng hóc, thiếu vật tư và nhân lực",
   "de_xuat_mua": [
@@ -1313,19 +1407,68 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     }
   ],
   "ha_tang_luu_y": "Diện tích phòng, nguồn điện, kế hoạch ngân sách 3-5 năm và các lưu ý khác",
-  "go_bang": "Bản gỡ băng đầy đủ lời thoại tiếng người đã phân vai, bỏ hoàn toàn tạp âm"
+  "go_bang": "Bản gỡ băng đầy đủ lời thoại tiếng người đã phân vai ([Người khảo sát]: ... / [Đơn vị / Bác sĩ]: ...), sửa đúng tên thiết bị y tế, bỏ hoàn toàn tạp âm và từ thừa"
 }`;
 
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts: [audioPart, { text: prompt }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.15 } })
-      });
-      if (!res.ok) throw new Error(`Lỗi API (${res.status})`);
-      const data = await res.json();
-      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+    try {
+      let rawJsonText = '';
+      const mimeType = normalizeAudioMime(au.mimeType, au.title);
+      const canUseGroq = groqKey && au.blob.size <= 24 * 1024 * 1024;
+
+      if (canUseGroq) {
+        try {
+          statusEl.textContent = '⚡ Bước 1/2: Groq Whisper đang gỡ băng giọng nói...';
+          const rawTranscript = await callGroqWhisper(au.blob, mimeType, vocab);
+
+          statusEl.textContent = '⚡ Bước 2/2: Groq AI đang phân vai & lập bảng đề xuất...';
+          const textPrompt = `Bạn là chuyên gia kỹ thuật khảo sát thiết bị y tế tại Việt Nam. Bối cảnh: "${au.contextLabel || 'Khảo sát chung'}".
+Từ điển chuyên ngành cần chuẩn hóa: ${vocab}${bmText}
+
+Dưới đây là bản gỡ băng thô từ cuộc trao đổi. Hãy giữ ĐẦY ĐỦ toàn bộ nội dung lời nói, phân vai rõ ràng theo từng lượt nói, sửa lỗi chính tả tên máy y tế và tổng hợp các mục theo chuẩn JSON:
+
+--- BẢN GỠ BĂNG THÔ ---
+${rawTranscript}
+--- HẾT ---
+
+${jsonSchemaPrompt}`;
+
+          rawJsonText = await callGroqChat(textPrompt, true);
+        } catch (groqErr) {
+          if (!apiKey) throw groqErr;
+          statusEl.textContent = 'Groq gặp sự cố, đang tự chuyển sang Gemini...';
+        }
+      }
+
+      if (!rawJsonText && apiKey) {
+        let audioPart;
+        if (au.blob.size <= 12 * 1024 * 1024) {
+          statusEl.textContent = '✨ Đang gửi âm thanh tới Gemini...';
+          const dataUrl = await blobToDataUrl(au.blob);
+          audioPart = { inline_data: { mime_type: mimeType, data: dataUrl.split(',')[1] } };
+        } else {
+          statusEl.textContent = '✨ Đang tải file lớn lên Gemini Files API...';
+          audioPart = { file_data: { mime_type: mimeType, file_uri: await uploadToGeminiFilesAPI(au.blob, mimeType, apiKey, au.title) } };
+        }
+
+        statusEl.textContent = '✨ Gemini đang lọc tạp âm và gỡ băng đầy đủ...';
+        const prompt = `Bạn là chuyên gia kỹ thuật khảo sát thiết bị y tế tại Việt Nam. Bối cảnh: "${au.contextLabel || 'Khảo sát chung'}".
+Từ điển chuyên ngành: ${vocab}${bmText}
+CHỈ ghi đầy đủ lời nói tiếng người, phân vai rõ ràng, BỎ QUA tạp âm.
+${jsonSchemaPrompt}`;
+
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [audioPart, { text: prompt }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.15 } })
+        });
+        if (!res.ok) throw new Error(`Lỗi Gemini API (${res.status})`);
+        const data = await res.json();
+        rawJsonText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      }
+
+      const cleaned = rawJsonText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
       let parsed;
-      try { parsed = JSON.parse(cleaned); } catch (_) { parsed = { thuc_trang: '', de_xuat_mua: [], ha_tang_luu_y: '', go_bang: rawText }; }
+      try { parsed = JSON.parse(cleaned); }
+      catch (_) { parsed = { thuc_trang: '', de_xuat_mua: [], ha_tang_luu_y: '', go_bang: rawJsonText }; }
 
       au.aiResult = parsed;
       await dbPut('audios', au);
@@ -1335,7 +1478,9 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
       showToast('Đã gỡ băng xong toàn bộ cuộc trò chuyện!');
     } catch (err) {
       statusEl.textContent = 'Lỗi: ' + err.message;
-    } finally { btn.disabled = false; }
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   // ==================== AI TỔNG HỢP TOÀN ĐƠN VỊ ====================
@@ -1346,8 +1491,11 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
   }
 
   async function runUnitMasterSummary() {
-    const { apiKey, model } = getSettings();
-    if (!apiKey) { showToast('Vui lòng nhập Gemini API Key trong Cài đặt ⚙️'); return; }
+    const { apiKey, model, groqKey } = getSettings();
+    if (!groqKey && !apiKey) {
+      showToast('Vui lòng nhập Groq API Key hoặc Gemini API Key trong Cài đặt ⚙️');
+      return;
+    }
     const sv = state.currentSurvey;
     const devices = await dbGetByIndex('devices', 'surveyId', sv.id);
     const audios = await dbGetByIndex('audios', 'surveyId', sv.id);
@@ -1356,7 +1504,6 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
     const btn = $('btn-unit-ai-summary');
     btn.disabled = true;
     statusEl.classList.remove('hidden');
-    statusEl.textContent = '✨ AI đang tổng hợp dữ liệu toàn đơn vị...';
 
     try {
       const devSummary = devices.map((d) =>
@@ -1374,10 +1521,10 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
         return `- Ghi âm ${i + 1} [${a.contextLabel || ''}] ${a.title}:\n  + Thực trạng: ${a.aiResult.thuc_trang}\n  + Đề xuất: ${props}\n  + Hạ tầng: ${a.aiResult.ha_tang_luu_y}`;
       }).join('\n\n');
 
-      const prompt = `Bạn là kỹ sư trưởng khảo sát trang thiết bị y tế. Hãy tổng hợp toàn bộ dữ liệu khảo sát sau của đơn vị "${sv.name}" (Ngày: ${sv.date}, Quy mô: ${sv.scaleInfo || 'Chưa rõ'}, Đầu mối: ${sv.contactName || ''}) thành một BÁO CÁO TỔNG HỢP KHẢO SÁT chuyên nghiệp, rõ ràng bằng tiếng Việt gồm 4 phần:
+      const prompt = `Bạn là kỹ sư trưởng khảo sát trang thiết bị y tế. Hãy tổng hợp toàn bộ dữ liệu khảo sát sau của đơn vị "${sv.name}" (Ngày: ${sv.date}, Quy mô: ${sv.scaleInfo || 'Chưa rõ'}, Đầu mối: ${sv.contactName || ''}) thành một BÁO CÁO TỔNG HỢP KHẢO SÁT chuyên nghiệp bằng tiếng Việt gồm 4 phần:
 1. Tổng quan đơn vị & Hạ tầng phòng máy
 2. Đánh giá thực trạng thiết bị hiện có (nhấn mạnh các máy cũ/hỏng cần thay thế)
-3. Danh mục đề xuất đầu tư mua sắm hợp nhất (phân nhóm theo mức độ ưu tiên: Cấp thiết / Trung hạn / Dài hạn, tránh trùng lặp giữa các cuộc họp)
+3. Danh mục đề xuất đầu tư mua sắm hợp nhất (phân nhóm: Cấp thiết / Trung hạn / Dài hạn, tránh trùng lặp)
 4. Kiến nghị triển khai kỹ thuật (nguồn điện, UPS, kết nối HIS/LIS, mặt bằng)
 
 DỮ LIỆU THIẾT BỊ HIỆN CÓ:
@@ -1389,13 +1536,27 @@ ${infraSummary || '(Chưa có)'}
 DỮ LIỆU TỪ CÁC CUỘC TRAO ĐỔI (GHI ÂM):
 ${audioSummary || '(Chưa có)'}`;
 
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.25 } })
-      });
-      if (!res.ok) throw new Error(`Lỗi API (${res.status})`);
-      const data = await res.json();
-      const report = (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      let report = '';
+      if (groqKey) {
+        try {
+          statusEl.textContent = '⚡ Groq AI đang tổng hợp báo cáo toàn đơn vị...';
+          report = await callGroqChat(prompt, false);
+        } catch (groqErr) {
+          if (!apiKey) throw groqErr;
+          statusEl.textContent = 'Groq bận, đang chuyển sang Gemini...';
+        }
+      }
+
+      if (!report && apiKey) {
+        statusEl.textContent = '✨ Gemini đang tổng hợp báo cáo toàn đơn vị...';
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.25 } })
+        });
+        if (!res.ok) throw new Error(`Lỗi Gemini API (${res.status})`);
+        const data = await res.json();
+        report = (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      }
 
       sv.masterReport = report;
       await dbPut('surveys', sv);
@@ -1576,6 +1737,9 @@ ${audioSummary || '(Chưa có)'}`;
       const s = getSettings();
       $('set-api-key').value = s.apiKey;
       $('set-model').value = s.model;
+      $('set-groq-key').value = s.groqKey;
+      $('set-groq-whisper').value = s.groqWhisper;
+      $('set-groq-text').value = s.groqText;
       $('set-vocab').value = s.vocab;
       updateStorageInfo();
       switchView('view-settings');
@@ -1941,6 +2105,9 @@ ${audioSummary || '(Chưa có)'}`;
       e.preventDefault();
       localStorage.setItem('med_gemini_key', $('set-api-key').value.trim());
       localStorage.setItem('med_gemini_model', $('set-model').value.trim() || 'gemini-2.5-flash');
+      localStorage.setItem('med_groq_key', $('set-groq-key').value.trim());
+      localStorage.setItem('med_groq_whisper', $('set-groq-whisper').value.trim() || 'whisper-large-v3-turbo');
+      localStorage.setItem('med_groq_text', $('set-groq-text').value.trim() || 'openai/gpt-oss-120b');
       localStorage.setItem('med_gemini_vocab', $('set-vocab').value.trim() || DEFAULT_MEDICAL_VOCAB);
       showToast('Đã lưu cài đặt!');
     };
