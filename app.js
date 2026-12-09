@@ -62,9 +62,9 @@
     replace: 'Cần thay thế'
   };
 
-  // ==================== INDEXEDDB WRAPPER (v2: Thêm bảng devices) ====================
+  // ==================== INDEXEDDB (v3: Thêm rec_drafts chống mất ghi âm) ====================
   const DB_NAME = 'MedSurveyPWA_DB';
-  const DB_VERSION = 2;
+  const DB_VERSION = 3;
   let db = null;
 
   function openDB() {
@@ -87,13 +87,14 @@
           ps.createIndex('deviceId', 'deviceId', { unique: false });
         } else {
           const ps = e.target.transaction.objectStore('photos');
-          if (!ps.indexNames.contains('deviceId')) {
-            ps.createIndex('deviceId', 'deviceId', { unique: false });
-          }
+          if (!ps.indexNames.contains('deviceId')) ps.createIndex('deviceId', 'deviceId', { unique: false });
         }
         if (!database.objectStoreNames.contains('audios')) {
           const as = database.createObjectStore('audios', { keyPath: 'id' });
           as.createIndex('surveyId', 'surveyId', { unique: false });
+        }
+        if (!database.objectStoreNames.contains('rec_drafts')) {
+          database.createObjectStore('rec_drafts', { keyPath: 'id' });
         }
       };
       req.onsuccess = () => { db = req.result; resolve(db); };
@@ -131,16 +132,29 @@
     editingDeviceId: null,
     currentAudioId: null,
     audioUrlCache: [],
+    // Main Recorder (Lọc tiếng người + Auto-save + Pause)
     mediaRecorder: null,
-    audioStream: null,
+    rawStream: null,
+    audioCtx: null,
+    analyser: null,
+    meterRaf: null,
     recChunks: [],
-    recStartTime: 0,
+    recElapsedMs: 0,
+    recLastTick: 0,
+    recPaused: false,
     recTimerInt: null,
+    recAutoSaveInt: null,
     recBookmarks: [],
-    wakeLock: null
+    wakeLock: null,
+    // Device Voice Note Recorder
+    vnRecorder: null,
+    vnStream: null,
+    vnAudioCtx: null,
+    vnChunks: [],
+    vnRecording: false
   };
 
-  // ==================== TIỆN ÍCH ẢNH AN TOÀN CHO iOS SAFARI ====================
+  // ==================== TIỆN ÍCH ====================
   const $ = (id) => document.getElementById(id);
 
   function uid() {
@@ -164,6 +178,7 @@
       .toLowerCase();
   }
 
+  // Giữ nguyên tiếng Việt có dấu chuẩn UTF-8 NFC cho Windows/macOS
   function sanitizeFileName(name) {
     return String(name || 'KhongTen')
       .normalize('NFC')
@@ -208,7 +223,6 @@
     return DEFAULT_DEVICES;
   }
 
-  // Nén ảnh trả về thẳng chuỗi Data URL (Base64) -> Triệt tiêu hoàn toàn lỗi dấu "?" trên iOS Safari
   function compressImageToDataUrl(file, maxDim = 1400, quality = 0.8) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -226,11 +240,8 @@
           canvas.height = height;
           const ctx = canvas.getContext('2d');
           ctx.drawImage(img, 0, 0, width, height);
-          try {
-            resolve(canvas.toDataURL('image/jpeg', quality));
-          } catch (_) {
-            resolve(ev.target.result);
-          }
+          try { resolve(canvas.toDataURL('image/jpeg', quality)); }
+          catch (_) { resolve(ev.target.result); }
         };
         img.onerror = () => resolve(ev.target.result);
         img.src = ev.target.result;
@@ -249,7 +260,6 @@
     });
   }
 
-  // Tự động nâng cấp ảnh cũ (dạng Blob) sang chuỗi Data URL để không bao giờ bị mất hình
   async function ensurePhotoDataUrl(ph) {
     if (ph.dataUrl && ph.dataUrl.startsWith('data:')) return ph.dataUrl;
     if (ph.blob) {
@@ -310,7 +320,71 @@
     } catch (_) {}
   }
 
-  // ==================== GEMINI AI HELPERS (BIỂN PHÒNG, TEM MÁY & GHI ÂM) ====================
+  // ==================== BỘ LỌC TẠP ÂM CHỈ THU TIẾNG NGƯỜI (WEB AUDIO API) ====================
+  async function createVoiceFilteredStream() {
+    const rawStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1
+      }
+    });
+
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+
+      const source = audioCtx.createMediaStreamSource(rawStream);
+
+      // 1. Cắt tần số thấp dưới 100Hz (ù điều hòa, tiếng gió, va chạm bàn, tiếng động cơ)
+      const highpass = audioCtx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 100;
+      highpass.Q.value = 0.7;
+
+      // 2. Cắt tần số cao trên 3800Hz (tiếng rít, tiếng sột soạt giấy, nhiễu nền điện tử)
+      const lowpass = audioCtx.createBiquadFilter();
+      lowpass.type = 'lowpass';
+      lowpass.frequency.value = 3800;
+      lowpass.Q.value = 0.7;
+
+      // 3. Cân bằng âm lượng (đẩy giọng nói xa rõ lên, nén tiếng va đập bất ngờ)
+      const compressor = audioCtx.createDynamicsCompressor();
+      compressor.threshold.value = -26;
+      compressor.knee.value = 24;
+      compressor.ratio.value = 4;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.15;
+
+      // 4. Đo sóng âm thời gian thực
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+
+      const dest = audioCtx.createMediaStreamDestination();
+      source.connect(highpass);
+      highpass.connect(lowpass);
+      lowpass.connect(compressor);
+      compressor.connect(analyser);
+      analyser.connect(dest);
+
+      return { rawStream, recordStream: dest.stream, audioCtx, analyser };
+    } catch (_) {
+      // Nếu thiết bị không hỗ trợ Web Audio destination, dùng luồng gốc (đã bật noiseSuppression)
+      return { rawStream, recordStream: rawStream, audioCtx: null, analyser: null };
+    }
+  }
+
+  function pickRecorderOptions() {
+    if (typeof MediaRecorder === 'undefined') return {};
+    if (MediaRecorder.isTypeSupported('audio/mp4')) return { mimeType: 'audio/mp4', audioBitsPerSecond: 64000 };
+    if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) return { mimeType: 'audio/webm;codecs=opus', audioBitsPerSecond: 48000 };
+    if (MediaRecorder.isTypeSupported('audio/webm')) return { mimeType: 'audio/webm' };
+    return {};
+  }
+
+  // ==================== GEMINI AI HELPERS ====================
   function getSettings() {
     return {
       apiKey: localStorage.getItem('med_gemini_key') || '',
@@ -322,7 +396,6 @@
   async function callGeminiVisionJSON(dataUrl, promptText) {
     const { apiKey, model } = getSettings();
     if (!apiKey) throw new Error('Chưa nhập Gemini API Key trong Cài đặt ⚙️');
-
     const { mimeType, base64 } = dataUrlToBase64Parts(dataUrl);
     if (!base64) throw new Error('Không đọc được dữ liệu ảnh');
 
@@ -332,12 +405,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          contents: [{
-            parts: [
-              { inline_data: { mime_type: mimeType, data: base64 } },
-              { text: promptText }
-            ]
-          }],
+          contents: [{ parts: [{ inline_data: { mime_type: mimeType, data: base64 } }, { text: promptText }] }],
           generationConfig: { responseMimeType: 'application/json', temperature: 0.1 }
         })
       }
@@ -345,29 +413,14 @@
     if (!res.ok) throw new Error(`Lỗi Gemini API (${res.status})`);
     const data = await res.json();
     const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    return JSON.parse(cleaned);
+    return JSON.parse(raw.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim());
   }
 
-  async function aiReadRoomSign(dataUrl) {
-    const prompt = `Bạn đang đọc biển tên khoa/phòng trong bệnh viện hoặc bệnh xá Việt Nam từ bức ảnh này.
-Trả về DUY NHẤT một JSON hợp lệ:
-{
-  "room_name": "Tên khoa/phòng viết chuẩn tiếng Việt, viết hoa chữ cái đầu hợp lý (VD: Phòng Nội soi tiêu hóa)"
-}`;
-    return callGeminiVisionJSON(dataUrl, prompt);
-  }
+  const aiReadRoomSign = (dataUrl) =>
+    callGeminiVisionJSON(dataUrl, `Đọc biển tên khoa/phòng bệnh viện từ ảnh. Trả về JSON: {"room_name": "Tên chuẩn tiếng Việt"}`);
 
-  async function aiReadDeviceInfo(dataUrl, roomName = '') {
-    const prompt = `Bạn là kỹ sư thiết bị y tế. Hãy quan sát ảnh máy y tế hoặc tem thông số máy này (thuộc phòng: ${roomName}).
-Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
-{
-  "model": "Tên ngắn gọn để đặt tên thư mục gồm Loại máy + Hãng + Model (VD: Máy siêu âm Aloka Prosound 2)",
-  "serial": "Số Serial (S/N) nếu thấy trên tem, không có để rỗng",
-  "note": "Thông tin ngắn gọn: năm SX, xuất xứ, nguồn điện hoặc tình trạng cũ/hỏng nhìn thấy"
-}`;
-    return callGeminiVisionJSON(dataUrl, prompt);
-  }
+  const aiReadDeviceInfo = (dataUrl, roomName = '') =>
+    callGeminiVisionJSON(dataUrl, `Kỹ sư thiết bị y tế, đọc ảnh máy/tem thuộc phòng ${roomName}. Trả về JSON: {"model": "Loại máy + Hãng + Model", "serial": "Số S/N hoặc rỗng", "note": "Năm SX, xuất xứ, tình trạng"}`);
 
   // ==================== MÀN HÌNH 1: DANH SÁCH ĐƠN VỊ ====================
   async function renderSurveys() {
@@ -378,11 +431,7 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
 
     const listEl = $('survey-list');
     listEl.innerHTML = '';
-
-    if (surveys.length === 0) {
-      $('survey-empty').classList.remove('hidden');
-      return;
-    }
+    if (surveys.length === 0) { $('survey-empty').classList.remove('hidden'); return; }
     $('survey-empty').classList.add('hidden');
 
     surveys.forEach((sv) => {
@@ -407,7 +456,7 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     updateStorageInfo();
   }
 
-  // ==================== MÀN HÌNH 2: CHI TIẾT ĐƠN VỊ (KHOA / PHÒNG) ====================
+  // ==================== MÀN HÌNH 2: CHI TIẾT ĐƠN VỊ ====================
   async function openSurveyDetail(surveyId) {
     const sv = await dbGet('surveys', surveyId);
     if (!sv) return;
@@ -423,6 +472,8 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     $('info-scale').value = sv.scaleInfo || '';
     $('info-notes').value = sv.notes || '';
 
+    renderUnitMasterOutput(sv.masterReport || '');
+    await checkInterruptedDraft();
     await renderRooms();
     await renderAudios();
     switchView('view-detail');
@@ -477,7 +528,6 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
           <span>→</span>
         </div>
       `;
-
       card.onclick = () => openRoomView(rm.id);
       card.querySelector('.room-done-btn').onclick = async (e) => {
         e.stopPropagation();
@@ -489,7 +539,7 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     });
   }
 
-  // ==================== MÀN HÌNH 3: DANH SÁCH THƯ MỤC MÁY TRONG PHÒNG ====================
+  // ==================== MÀN HÌNH 3: DANH SÁCH MÁY TRONG PHÒNG ====================
   async function openRoomView(roomId) {
     state.currentRoomId = roomId;
     const rm = state.currentSurvey.rooms.find((r) => r.id === roomId);
@@ -499,7 +549,6 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     updateRoomDoneHeaderBtn(rm);
     renderRoomInfra(rm);
     $('room-ai-loading').classList.add('hidden');
-
     await renderRoomDevices();
     switchView('view-room');
   }
@@ -528,48 +577,30 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     const roomPhotos = await dbGetByIndex('photos', 'roomId', state.currentRoomId);
 
     $('room-view-count').textContent = `${devices.length} thư mục máy · ${roomPhotos.length} ảnh`;
-
     const listEl = $('device-list');
     listEl.innerHTML = '';
-
-    if (devices.length === 0) {
-      $('device-empty').classList.remove('hidden');
-    } else {
-      $('device-empty').classList.add('hidden');
-    }
+    $('device-empty').classList.toggle('hidden', devices.length > 0);
 
     for (const dev of devices) {
-      const devPhotos = roomPhotos
-        .filter((p) => p.deviceId === dev.id)
-        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      let thumbSrc = '';
-      if (devPhotos.length > 0) {
-        thumbSrc = await ensurePhotoDataUrl(devPhotos[0]);
-      }
+      const devPhotos = roomPhotos.filter((p) => p.deviceId === dev.id).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      const thumbSrc = devPhotos.length > 0 ? await ensurePhotoDataUrl(devPhotos[0]) : '';
 
       const card = document.createElement('div');
       card.className = 'device-card';
       card.innerHTML = `
-        <div class="device-thumb-box">
-          ${thumbSrc ? `<img src="${thumbSrc}" alt="Máy" />` : '📁'}
-        </div>
+        <div class="device-thumb-box">${thumbSrc ? `<img src="${thumbSrc}" alt="Máy" />` : '📁'}</div>
         <div class="device-card-body">
           <div class="device-card-title">${escapeHtml(dev.name)}</div>
-          <div class="device-card-sub">
-            📷 ${devPhotos.length} ảnh${dev.serial ? ' · S/N: ' + escapeHtml(dev.serial) : ''}
-          </div>
+          <div class="device-card-sub">📷 ${devPhotos.length} ảnh${dev.serial ? ' · S/N: ' + escapeHtml(dev.serial) : ''}</div>
           <div class="device-card-actions">
             <button type="button" class="q-status ${dev.status === 'good' ? 'active-good' : ''}" data-st="good">Tốt</button>
             <button type="button" class="q-status ${dev.status === 'old' ? 'active-old' : ''}" data-st="old">Hỏng/Cũ</button>
             <button type="button" class="q-status ${dev.status === 'replace' ? 'active-replace' : ''}" data-st="replace">Cần thay</button>
           </div>
         </div>
-        <button type="button" class="quick-cam-btn" title="Chụp thêm ảnh vào máy này">📷</button>
+        <button type="button" class="quick-cam-btn" title="Chụp thêm ảnh">📷</button>
       `;
-
       card.onclick = () => openDeviceView(dev.id);
-
-      // Đổi trạng thái máy tại chỗ
       card.querySelectorAll('.q-status').forEach((btn) => {
         btn.onclick = async (e) => {
           e.stopPropagation();
@@ -580,18 +611,14 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
           });
         };
       });
-
-      // Chụp thêm ảnh nhanh vào đúng thư mục máy này
       card.querySelector('.quick-cam-btn').onclick = (e) => {
         e.stopPropagation();
         state.quickCamDeviceId = dev.id;
         $('input-quick-device-cam').click();
       };
-
       listEl.appendChild(card);
     }
 
-    // Hiển thị ảnh cũ không có deviceId (nếu người dùng có chụp ở phiên bản v1/v2)
     const legacyPhotos = roomPhotos.filter((p) => !p.deviceId);
     const legacyWrap = $('legacy-photos-wrap');
     const legacyList = $('legacy-photo-list');
@@ -606,7 +633,7 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
           <img class="photo-thumb" src="${src}" alt="Ảnh cũ" />
           <div class="photo-info">
             <div class="photo-fname">${escapeHtml(ph.fileName)}</div>
-            <div class="photo-note-preview">${escapeHtml(ph.model || 'Ảnh lẻ chưa gán máy')}</div>
+            <div class="photo-note-preview">${escapeHtml(ph.model || 'Ảnh lẻ')}</div>
           </div>
         `;
         item.onclick = () => openPhotoModal(ph.id);
@@ -617,64 +644,34 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     }
   }
 
-  // Chụp 1 ảnh tem -> AI đọc -> Tự tạo thư mục máy mới & lưu ảnh đó vào trong luôn
   async function handleQuickAiCreateDevice(file) {
     if (!file) return;
     const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
     const loadingEl = $('room-ai-loading');
     loadingEl.classList.remove('hidden');
     loadingEl.textContent = 'Đang nén ảnh & gửi AI nhận diện tên máy...';
-
     try {
       const dataUrl = await compressImageToDataUrl(file);
-      let modelName = '';
-      let serial = '';
-      let note = '';
-
+      let modelName = '', serial = '', note = '';
       if (getSettings().apiKey) {
         try {
           const info = await aiReadDeviceInfo(dataUrl, rm.name);
-          modelName = info.model || '';
-          serial = info.serial || '';
-          note = info.note || '';
-        } catch (aiErr) {
-          showToast('AI không đọc được (' + aiErr.message + '), tự tạo thư mục tạm.');
-        }
-      } else {
-        showToast('Chưa có API Key -> Tạo thư mục tạm, bạn có thể đổi tên sau.');
+          modelName = info.model || ''; serial = info.serial || ''; note = info.note || '';
+        } catch (aiErr) { showToast('AI chưa đọc được (' + aiErr.message + '), tạo thư mục tạm.'); }
       }
-
       const existingDevs = await dbGetByIndex('devices', 'roomId', rm.id);
       if (!modelName) modelName = `Thiết bị ${existingDevs.length + 1}`;
 
       const newDev = {
-        id: uid(),
-        surveyId: state.currentSurvey.id,
-        roomId: rm.id,
-        roomName: rm.name,
-        name: modelName,
-        serial,
-        status: 'good',
-        note,
-        createdAt: Date.now()
+        id: uid(), surveyId: state.currentSurvey.id, roomId: rm.id, roomName: rm.name,
+        name: modelName, serial, status: 'good', note, createdAt: Date.now()
       };
       await dbPut('devices', newDev);
-
-      // Lưu luôn bức ảnh vừa chụp thành ảnh 01 trong thư mục máy mới
-      const fileName = `${sanitizeFileName(modelName)}_01.jpg`;
       await dbPut('photos', {
-        id: uid(),
-        surveyId: state.currentSurvey.id,
-        roomId: rm.id,
-        roomName: rm.name,
-        deviceId: newDev.id,
-        deviceName: newDev.name,
-        fileName,
-        dataUrl,
-        note: 'Ảnh nhận diện / tem máy',
-        createdAt: Date.now()
+        id: uid(), surveyId: state.currentSurvey.id, roomId: rm.id, roomName: rm.name,
+        deviceId: newDev.id, deviceName: newDev.name,
+        fileName: `${sanitizeFileName(modelName)}_01.jpg`, dataUrl, note: 'Ảnh tem máy', createdAt: Date.now()
       });
-
       loadingEl.classList.add('hidden');
       showToast(`Đã tạo thư mục: ${newDev.name}`);
       await openDeviceView(newDev.id);
@@ -684,13 +681,13 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     }
   }
 
-  // ==================== MÀN HÌNH 4: CHI TIẾT THƯ MỤC 1 MÁY (NHIỀU ẢNH) ====================
+  // ==================== MÀN HÌNH 4: CHI TIẾT 1 MÁY + VOICE NOTE ====================
   async function openDeviceView(deviceId) {
     const dev = await dbGet('devices', deviceId);
     if (!dev) return;
     state.currentDevice = dev;
-
     $('device-view-title').textContent = dev.name;
+    $('device-voicenote-status').classList.add('hidden');
     renderDeviceSummaryCard(dev);
     await renderDevicePhotos();
     switchView('view-device');
@@ -703,24 +700,129 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     const lines = [];
     if (dev.serial) lines.push(`<div><strong>Số Serial (S/N):</strong> ${escapeHtml(dev.serial)}</div>`);
     if (dev.note) lines.push(`<div><strong>Ghi chú:</strong> ${escapeHtml(dev.note)}</div>`);
-    if (lines.length === 0) lines.push(`<div class="muted-text" style="margin:0;">Chưa có Serial/ghi chú. Bấm ✏️ góc trên hoặc bấm ✨ AI đọc trên ảnh tem máy.</div>`);
+    if (lines.length === 0) lines.push(`<div class="muted-text" style="margin:0;">Chưa có ghi chú. Bấm nút 🎙️ bên dưới để nói ghi chú nhanh.</div>`);
     $('device-view-meta').innerHTML = lines.join('');
+  }
+
+  async function toggleDeviceVoiceNote() {
+    const btn = $('btn-device-voicenote');
+    const st = $('device-voicenote-status');
+
+    if (state.vnRecording) {
+      // Dừng ghi Voice Note
+      state.vnRecording = false;
+      btn.classList.remove('recording');
+      btn.textContent = '🎙️ Ghi âm ghi chú nhanh máy này (AI tự điền chữ)';
+      if (state.vnRecorder && state.vnRecorder.state !== 'inactive') {
+        state.vnRecorder.stop();
+      }
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showToast('Trình duyệt không hỗ trợ micro.'); return;
+    }
+
+    try {
+      const { rawStream, recordStream, audioCtx } = await createVoiceFilteredStream();
+      state.vnStream = rawStream;
+      state.vnAudioCtx = audioCtx;
+      state.vnChunks = [];
+
+      const recorder = new MediaRecorder(recordStream, pickRecorderOptions());
+      state.vnRecorder = recorder;
+      recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) state.vnChunks.push(e.data); };
+      recorder.onstop = async () => {
+        if (state.vnStream) state.vnStream.getTracks().forEach((t) => t.stop());
+        if (state.vnAudioCtx) state.vnAudioCtx.close().catch(() => {});
+        state.vnStream = null; state.vnAudioCtx = null;
+
+        if (!state.vnChunks.length) return;
+        const mimeType = recorder.mimeType || 'audio/mp4';
+        const blob = new Blob(state.vnChunks, { type: mimeType });
+        await transcribeDeviceVoiceNote(blob, mimeType);
+      };
+
+      recorder.start(1000);
+      state.vnRecording = true;
+      btn.classList.add('recording');
+      btn.textContent = '⏹ Đang thu (Lọc ồn)... Bấm để dừng & chuyển chữ';
+      st.classList.remove('hidden');
+      st.textContent = 'Hãy nói ngắn gọn tình trạng máy, hỏng hóc, nhu cầu thay thế...';
+    } catch (err) {
+      showToast('Không mở được Micro: ' + err.message);
+    }
+  }
+
+  async function transcribeDeviceVoiceNote(blob, mimeType) {
+    const dev = state.currentDevice;
+    const st = $('device-voicenote-status');
+    const { apiKey, model, vocab } = getSettings();
+
+    if (!apiKey) {
+      // Lưu tạm vào danh sách Ghi âm của đơn vị nếu chưa có API key
+      await dbPut('audios', {
+        id: uid(), surveyId: dev.surveyId, title: `Ghi chú máy: ${dev.name}`,
+        contextLabel: dev.roomName, blob, mimeType: normalizeAudioMime(mimeType),
+        duration: 0, bookmarks: [], aiResult: null, createdAt: Date.now()
+      });
+      st.textContent = 'Chưa có API Key -> Đã lưu file vào tab Ghi âm & AI.';
+      showToast('Đã lưu Voice Note vào tab Ghi âm');
+      return;
+    }
+
+    st.classList.remove('hidden');
+    st.textContent = '✨ AI đang lọc tiếng người và chuyển thành ghi chú máy...';
+    try {
+      const dataUrl = await blobToDataUrl(blob);
+      const base64 = dataUrl.split(',')[1];
+      const prompt = `Chuyển đoạn ghi âm ngắn này về thiết bị y tế "${dev.name}" thành văn bản tiếng Việt sạch sẽ, súc tích.
+CHỈ ghi lại lời nói của con người, BỎ QUA HOÀN TOÀN tạp âm/tiếng ồn nền. Chú ý thuật ngữ: ${vocab}.
+Chỉ trả về nội dung văn bản ghi chú, không thêm lời dẫn.`;
+
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ inline_data: { mime_type: normalizeAudioMime(mimeType), data: base64 } }, { text: prompt }] }],
+            generationConfig: { temperature: 0.1 }
+          })
+        }
+      );
+      if (!res.ok) throw new Error(`Lỗi API (${res.status})`);
+      const data = await res.json();
+      const text = (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      if (text) {
+        dev.note = dev.note ? `${dev.note}\n• ${text}` : text;
+        await dbPut('devices', dev);
+        renderDeviceSummaryCard(dev);
+        st.classList.add('hidden');
+        showToast('Đã tự điền ghi chú máy!');
+      } else {
+        st.textContent = 'Không nghe thấy lời nói rõ ràng trong bản ghi.';
+      }
+    } catch (err) {
+      // Nếu mất mạng, tự động lưu file vào tab Ghi âm để xử lý sau
+      await dbPut('audios', {
+        id: uid(), surveyId: dev.surveyId, title: `Ghi chú máy: ${dev.name}`,
+        contextLabel: dev.roomName, blob, mimeType: normalizeAudioMime(mimeType),
+        duration: 0, bookmarks: [], aiResult: null, createdAt: Date.now()
+      });
+      st.textContent = 'Đang ngoại tuyến/lỗi mạng -> Đã lưu bản ghi vào tab Ghi âm & AI để dịch sau.';
+      showToast('Đã lưu dự phòng vào tab Ghi âm');
+    }
   }
 
   async function renderDevicePhotos() {
     const dev = state.currentDevice;
     if (!dev) return;
-    const photos = (await dbGetByIndex('photos', 'deviceId', dev.id))
-      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-
+    const photos = (await dbGetByIndex('photos', 'deviceId', dev.id)).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     $('device-view-sub').textContent = `${photos.length} ảnh trong thư mục máy`;
     const list = $('photo-list');
     list.innerHTML = '';
-
-    if (photos.length === 0) {
-      $('photo-empty').classList.remove('hidden');
-      return;
-    }
+    if (photos.length === 0) { $('photo-empty').classList.remove('hidden'); return; }
     $('photo-empty').classList.add('hidden');
 
     for (const ph of photos) {
@@ -737,27 +839,16 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
           </div>
         </div>
       `;
-
       card.querySelector('.photo-thumb').onclick = () => openPhotoModal(ph.id);
       card.querySelector('.photo-note-preview').onclick = () => openPhotoModal(ph.id);
-
-      // AI đọc tem ảnh này -> cập nhật tên thư mục máy + Serial + Ghi chú, KHÔNG làm mất ảnh
       card.querySelector('.q-ai-btn').onclick = async (e) => {
         e.stopPropagation();
         const btn = e.currentTarget;
-        btn.disabled = true;
-        btn.textContent = '⏳ AI đang đọc...';
-        try {
-          await runAiUpdateDeviceFromPhoto(ph);
-          btn.disabled = false;
-          btn.textContent = '✨ AI đọc tem cập nhật tên máy';
-        } catch (err) {
-          showToast(err.message);
-          btn.disabled = false;
-          btn.textContent = '✨ AI đọc tem cập nhật tên máy';
-        }
+        btn.disabled = true; btn.textContent = '⏳ AI đang đọc...';
+        try { await runAiUpdateDeviceFromPhoto(ph); }
+        catch (err) { showToast(err.message); }
+        finally { btn.disabled = false; btn.textContent = '✨ AI đọc tem cập nhật tên máy'; }
       };
-
       list.appendChild(card);
     }
   }
@@ -765,69 +856,43 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
   async function runAiUpdateDeviceFromPhoto(ph) {
     const dataUrl = await ensurePhotoDataUrl(ph);
     const info = await aiReadDeviceInfo(dataUrl, ph.roomName || '');
-
     const dev = ph.deviceId ? await dbGet('devices', ph.deviceId) : null;
     if (dev) {
       if (info.model) dev.name = info.model;
       if (info.serial) dev.serial = info.serial;
       if (info.note) dev.note = dev.note ? `${dev.note} | ${info.note}` : info.note;
       await dbPut('devices', dev);
-
       if (state.currentDevice && state.currentDevice.id === dev.id) {
         state.currentDevice = dev;
         $('device-view-title').textContent = dev.name;
         renderDeviceSummaryCard(dev);
       }
       showToast(`Đã cập nhật tên thư mục: ${dev.name}`);
-    } else {
-      // Ảnh lẻ từ bản cũ
-      if (info.model) ph.model = info.model;
-      if (info.serial) ph.serial = info.serial;
-      if (info.note) ph.note = info.note;
-      await dbPut('photos', ph);
-      await renderRoomDevices();
-      showToast('AI đã đọc xong ảnh!');
     }
   }
 
   async function addPhotosToDevice(fileList, targetDeviceId = null) {
     if (!fileList || fileList.length === 0) return;
-    const devId = targetDeviceId || state.currentDevice?.id;
-    const dev = await dbGet('devices', devId);
+    const dev = await dbGet('devices', targetDeviceId || state.currentDevice?.id);
     if (!dev) return;
-
     const existing = await dbGetByIndex('photos', 'deviceId', dev.id);
     let seq = existing.length;
     const prefix = sanitizeFileName(dev.name);
 
-    showToast(`Đang lưu ${fileList.length} ảnh vào ${dev.name}...`);
+    showToast(`Đang lưu ${fileList.length} ảnh...`);
     for (const file of Array.from(fileList)) {
       try {
         seq += 1;
         const dataUrl = await compressImageToDataUrl(file);
-        const fileName = `${prefix}_${String(seq).padStart(2, '0')}.jpg`;
         await dbPut('photos', {
-          id: uid(),
-          surveyId: dev.surveyId,
-          roomId: dev.roomId,
-          roomName: dev.roomName,
-          deviceId: dev.id,
-          deviceName: dev.name,
-          fileName,
-          dataUrl,
-          note: '',
-          createdAt: Date.now()
+          id: uid(), surveyId: dev.surveyId, roomId: dev.roomId, roomName: dev.roomName,
+          deviceId: dev.id, deviceName: dev.name,
+          fileName: `${prefix}_${String(seq).padStart(2, '0')}.jpg`, dataUrl, note: '', createdAt: Date.now()
         });
-      } catch (err) {
-        console.error(err);
-      }
+      } catch (err) { console.error(err); }
     }
-
-    if (targetDeviceId) {
-      await renderRoomDevices();
-    } else {
-      await renderDevicePhotos();
-    }
+    if (targetDeviceId) await renderRoomDevices();
+    else await renderDevicePhotos();
     updateStorageInfo();
     showToast(`Đã lưu ${fileList.length} ảnh!`);
   }
@@ -836,20 +901,16 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     const ph = await dbGet('photos', photoId);
     if (!ph) return;
     state.editingPhotoId = photoId;
-    const src = await ensurePhotoDataUrl(ph);
-
     $('modal-photo-filename').textContent = ph.fileName;
-    $('modal-photo-img').src = src;
+    $('modal-photo-img').src = await ensurePhotoDataUrl(ph);
     $('photo-note').value = ph.note || '';
     openModal('modal-photo');
   }
 
-  // ==================== MODAL THÊM / SỬA MÁY ====================
   function openDeviceModal(editDev = null) {
     state.pendingDevicePhotoDataUrl = null;
     $('ai-device-tag-status').classList.add('hidden');
     const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
-
     if (editDev) {
       state.editingDeviceId = editDev.id;
       $('modal-device-title').textContent = 'Sửa thông tin thư mục máy';
@@ -865,20 +926,14 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
       $('btn-delete-device').classList.add('hidden');
       setModalDeviceStatus('good');
     }
-
-    // Hiện chip gợi ý máy theo phòng
-    const chips = getSuggestionsForRoom(rm?.name || '');
     const wrap = $('modal-device-chips');
     wrap.innerHTML = '';
-    chips.forEach((name) => {
+    getSuggestionsForRoom(rm?.name || '').forEach((name) => {
       const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'device-chip';
-      b.textContent = name;
+      b.type = 'button'; b.className = 'device-chip'; b.textContent = name;
       b.onclick = () => { $('dev-name').value = name; };
       wrap.appendChild(b);
     });
-
     openModal('modal-device');
   }
 
@@ -888,7 +943,37 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     });
   }
 
-  // ==================== GHI ÂM, BOOKMARK & NHẬP FILE ====================
+  // ==================== GHI ÂM NÂNG CAO (LỌC ỒN + AUTO-SAVE + PAUSE + DIMMER) ====================
+  async function checkInterruptedDraft() {
+    if (!state.currentSurvey) return;
+    const draft = await dbGet('rec_drafts', 'active_draft');
+    const banner = $('audio-recover-banner');
+    if (draft && draft.surveyId === state.currentSurvey.id && draft.chunks && draft.chunks.length > 0) {
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+  }
+
+  async function saveRecordingDraft() {
+    if (!state.currentSurvey || !state.recChunks.length) return;
+    try {
+      await dbPut('rec_drafts', {
+        id: 'active_draft',
+        surveyId: state.currentSurvey.id,
+        title: $('rec-title').value.trim() || `Ghi âm ${todayStr()}`,
+        contextLabel: $('rec-context').value || 'Khảo sát chung',
+        mimeType: state.mediaRecorder?.mimeType || 'audio/mp4',
+        chunks: [...state.recChunks],
+        bookmarks: [...state.recBookmarks],
+        duration: Math.floor(state.recElapsedMs / 1000),
+        updatedAt: Date.now()
+      });
+      const t = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      $('rec-autosave-text').textContent = `✓ Đã lưu nháp ${t}`;
+    } catch (_) {}
+  }
+
   async function renderAudios() {
     if (!state.currentSurvey) return;
     const audios = (await dbGetByIndex('audios', 'surveyId', state.currentSurvey.id))
@@ -907,9 +992,10 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
       card.innerHTML = `
         <div class="card-title">🎙️ ${escapeHtml(au.title)}</div>
         <div class="card-meta">
+          ${au.contextLabel ? `<span class="pill-count">${escapeHtml(au.contextLabel)}</span>` : ''}
           <span>⏱ ${au.duration ? formatTime(au.duration) : sizeMB + ' MB'}</span>
-          <span class="pill-count">🔖 ${bmCount} mốc</span>
-          ${au.aiResult ? '<span class="pill-ai">✨ Đã phân tích AI</span>' : ''}
+          ${bmCount > 0 ? `<span>🔖 ${bmCount} mốc</span>` : ''}
+          ${au.aiResult ? '<span class="pill-ai">✨ Đã gỡ băng AI</span>' : ''}
         </div>
       `;
       card.onclick = () => openAudioDetail(au.id);
@@ -929,21 +1015,42 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     if (state.wakeLock) { state.wakeLock.release().catch(() => {}); state.wakeLock = null; }
   }
 
+  function startAudioMeter() {
+    if (!state.analyser) return;
+    const data = new Uint8Array(state.analyser.frequencyBinCount);
+    const bar = $('rec-meter-bar');
+    const loop = () => {
+      if (!state.analyser) return;
+      if (state.recPaused) {
+        bar.style.width = '2%';
+      } else {
+        state.analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) sum += data[i];
+        const pct = Math.min(100, Math.max(4, Math.round((sum / data.length) * 1.6)));
+        bar.style.width = pct + '%';
+      }
+      state.meterRaf = requestAnimationFrame(loop);
+    };
+    state.meterRaf = requestAnimationFrame(loop);
+  }
+
   async function startRecording() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showToast('Trình duyệt không hỗ trợ ghi âm trực tiếp.'); return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      state.audioStream = stream;
+      const { rawStream, recordStream, audioCtx, analyser } = await createVoiceFilteredStream();
+      state.rawStream = rawStream;
+      state.audioCtx = audioCtx;
+      state.analyser = analyser;
       state.recChunks = [];
       state.recBookmarks = [];
+      state.recElapsedMs = 0;
+      state.recPaused = false;
+      state.recLastTick = Date.now();
 
-      let options = {};
-      if (MediaRecorder.isTypeSupported('audio/mp4')) options.mimeType = 'audio/mp4';
-      else if (MediaRecorder.isTypeSupported('audio/webm')) options.mimeType = 'audio/webm';
-
-      const recorder = new MediaRecorder(stream, options);
+      const recorder = new MediaRecorder(recordStream, pickRecorderOptions());
       state.mediaRecorder = recorder;
       recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) state.recChunks.push(e.data); };
 
@@ -951,43 +1058,99 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
       $('rec-bm-note').value = '';
       $('rec-bm-list').innerHTML = '';
       $('rec-timer').textContent = '00:00';
+      $('dimmer-timer').textContent = '00:00';
+      $('rec-autosave-text').textContent = 'Tự lưu mỗi 15s';
+      $('btn-pause-record').textContent = '⏸ Tạm dừng';
 
-      state.recStartTime = Date.now();
-      recorder.start(1000);
+      // Thu từng mảnh 5 giây để tự động lưu nháp liên tục
+      recorder.start(5000);
       await requestWakeLock();
+      startAudioMeter();
+
       state.recTimerInt = setInterval(() => {
-        $('rec-timer').textContent = formatTime((Date.now() - state.recStartTime) / 1000);
+        if (!state.recPaused) {
+          const now = Date.now();
+          state.recElapsedMs += (now - state.recLastTick);
+          state.recLastTick = now;
+          const str = formatTime(state.recElapsedMs / 1000);
+          $('rec-timer').textContent = str;
+          $('dimmer-timer').textContent = str;
+        }
       }, 500);
+
+      state.recAutoSaveInt = setInterval(saveRecordingDraft, 15000);
       openModal('modal-recorder');
-    } catch (err) { showToast('Không mở được Micro: ' + err.message); }
+    } catch (err) {
+      showToast('Không mở được Micro: ' + err.message);
+    }
+  }
+
+  function togglePauseRecording() {
+    const rec = state.mediaRecorder;
+    if (!rec) return;
+    if (state.recPaused) {
+      if (rec.state === 'paused' && rec.resume) rec.resume();
+      state.recPaused = false;
+      state.recLastTick = Date.now();
+      $('btn-pause-record').textContent = '⏸ Tạm dừng';
+      $('wakelock-status').textContent = '● REC';
+      showToast('Tiếp tục ghi âm');
+    } else {
+      if (rec.state === 'recording' && rec.pause) rec.pause();
+      state.recPaused = true;
+      $('btn-pause-record').textContent = '▶ Tiếp tục';
+      $('wakelock-status').textContent = '⏸ TẠM DỪNG';
+      saveRecordingDraft();
+      showToast('Đã tạm dừng & lưu nháp');
+    }
   }
 
   function stopRecording(save = true) {
     clearInterval(state.recTimerInt);
+    clearInterval(state.recAutoSaveInt);
+    cancelAnimationFrame(state.meterRaf);
     releaseWakeLock();
+    $('dimmer-overlay').classList.add('hidden');
+
     const recorder = state.mediaRecorder;
     if (!recorder) { closeModal('modal-recorder'); return; }
-    const duration = Math.floor((Date.now() - state.recStartTime) / 1000);
+
+    const duration = Math.floor(state.recElapsedMs / 1000);
     const title = $('rec-title').value.trim() || `Ghi âm ${todayStr()}`;
+    const contextLabel = $('rec-context').value || 'Khảo sát chung';
 
     recorder.onstop = async () => {
-      if (state.audioStream) { state.audioStream.getTracks().forEach((t) => t.stop()); state.audioStream = null; }
+      if (state.rawStream) { state.rawStream.getTracks().forEach((t) => t.stop()); state.rawStream = null; }
+      if (state.audioCtx) { state.audioCtx.close().catch(() => {}); state.audioCtx = null; }
+      state.analyser = null;
+
+      await dbDelete('rec_drafts', 'active_draft').catch(() => {});
+
       if (save && state.recChunks.length > 0) {
         const mimeType = recorder.mimeType || 'audio/mp4';
         await dbPut('audios', {
-          id: uid(), surveyId: state.currentSurvey.id, title,
+          id: uid(), surveyId: state.currentSurvey.id, title, contextLabel,
           blob: new Blob(state.recChunks, { type: mimeType }), mimeType,
           duration, bookmarks: [...state.recBookmarks], aiResult: null, createdAt: Date.now()
         });
         await renderAudios();
+        await checkInterruptedDraft();
         updateStorageInfo();
-        showToast('Đã lưu bản ghi âm!');
+        showToast('Đã lưu bản ghi âm lọc tiếng người!');
       }
       state.mediaRecorder = null;
       closeModal('modal-recorder');
     };
+
     if (recorder.state !== 'inactive') recorder.stop();
     else closeModal('modal-recorder');
+  }
+
+  function addLiveBookmark(tag, note = '') {
+    const sec = state.recElapsedMs / 1000;
+    state.recBookmarks.push({ id: uid(), time: sec, tag, note });
+    renderRecorderBookmarks();
+    showToast(`Đã đánh dấu ${tag} tại ${formatTime(sec)}`);
   }
 
   function renderRecorderBookmarks() {
@@ -1004,13 +1167,13 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     if (!file) return;
     await dbPut('audios', {
       id: uid(), surveyId: state.currentSurvey.id,
-      title: file.name.replace(/\.[^.]+$/, ''), blob: file,
-      mimeType: normalizeAudioMime(file.type, file.name),
+      title: file.name.replace(/\.[^.]+$/, ''), contextLabel: 'Nhập từ máy',
+      blob: file, mimeType: normalizeAudioMime(file.type, file.name),
       duration: 0, bookmarks: [], aiResult: null, createdAt: Date.now()
     });
     await renderAudios();
     updateStorageInfo();
-    showToast('Đã nhập file ghi âm thành công!');
+    showToast('Đã nhập file ghi âm!');
   }
 
   function normalizeAudioMime(rawType, fileName = '') {
@@ -1031,10 +1194,10 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
     if (!au) return;
     state.currentAudioId = audioId;
     $('audio-detail-title').textContent = au.title;
+    $('audio-context-badge').textContent = au.contextLabel || 'Khảo sát chung';
     const url = URL.createObjectURL(au.blob);
     state.audioUrlCache.push(url);
     $('audio-player').src = url;
-    $('play-bm-note').value = '';
     $('ai-status').classList.add('hidden');
     renderAudioBookmarks(au);
     renderAiOutput(au.aiResult);
@@ -1044,25 +1207,35 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
   function renderAudioBookmarks(au) {
     const el = $('audio-bm-list'); el.innerHTML = '';
     const bms = (au.bookmarks || []).sort((a, b) => a.time - b.time);
-    if (bms.length === 0) { el.innerHTML = '<p class="muted-text">Chưa có mốc đánh dấu nào.</p>'; return; }
+    if (bms.length === 0) return;
     bms.forEach((bm) => {
       const div = document.createElement('div');
       div.className = 'bm-item';
-      div.innerHTML = `<span class="bm-time">▶ ${formatTime(bm.time)}</span><span class="bm-tag">${escapeHtml(bm.tag)}</span><span style="flex:1">${escapeHtml(bm.note || '')}</span>`;
-      div.onclick = () => { const p = $('audio-player'); p.currentTime = bm.time; p.play().catch(() => {}); };
+      div.innerHTML = `<span class="bm-time">${formatTime(bm.time)}</span><span class="bm-tag">${escapeHtml(bm.tag)}</span><span style="flex:1">${escapeHtml(bm.note || '')}</span>`;
       el.appendChild(div);
     });
   }
 
   function renderAiOutput(ai) {
     const out = $('ai-output');
-    if (!ai) { out.innerHTML = '<p class="muted-text">Chưa có kết quả phân tích AI.</p>'; return; }
-    const rows = (ai.de_xuat_mua || []).map((d) => `<tr><td><strong>${escapeHtml(d.ten_thiet_bi)}</strong></td><td>${escapeHtml(d.so_luong || '—')}</td><td>${escapeHtml(d.ly_do_ghi_chu || '')}</td></tr>`).join('');
+    if (!ai) {
+      out.innerHTML = '<p class="muted-text">Bấm <strong>✨ Phân tích Gemini AI</strong> để gỡ băng đầy đủ toàn bộ lời thoại tiếng người (bỏ tạp âm) và lập bảng đề xuất.</p>';
+      return;
+    }
+    const rows = (ai.de_xuat_mua || []).map((d) => `
+      <tr>
+        <td><strong>${escapeHtml(d.ten_thiet_bi)}</strong></td>
+        <td>${escapeHtml(d.so_luong || '—')}</td>
+        <td>${escapeHtml(d.muc_uu_tien || '—')}</td>
+        <td>${escapeHtml(d.ly_do_ghi_chu || '')}</td>
+      </tr>`
+    ).join('');
+
     out.innerHTML = `
-      <div class="ai-block"><h5>1. Thực trạng</h5><div>${escapeHtml(ai.thuc_trang || '')}</div></div>
-      <div class="ai-block"><h5>2. Đề xuất mua</h5>${rows ? `<table class="ai-table"><thead><tr><th>Thiết bị</th><th>SL</th><th>Lý do</th></tr></thead><tbody>${rows}</tbody></table>` : '<div>Không có</div>'}</div>
-      <div class="ai-block"><h5>3. Hạ tầng & lưu ý</h5><div>${escapeHtml(ai.ha_tang_luu_y || '')}</div></div>
-      <div class="ai-block"><h5>4. Gỡ băng chi tiết</h5><div>${escapeHtml(ai.go_bang || '')}</div></div>
+      <div class="ai-block"><h5>1. Thực trạng thiết bị & nhân lực</h5><div>${escapeHtml(ai.thuc_trang || '')}</div></div>
+      <div class="ai-block"><h5>2. Danh mục đề xuất đầu tư</h5>${rows ? `<table class="ai-table"><thead><tr><th>Thiết bị</th><th>SL</th><th>Ưu tiên</th><th>Cấu hình / Lý do</th></tr></thead><tbody>${rows}</tbody></table>` : '<div>Không có đề xuất mua mới cụ thể.</div>'}</div>
+      <div class="ai-block"><h5>3. Hạ tầng, ngân sách & lưu ý</h5><div>${escapeHtml(ai.ha_tang_luu_y || '')}</div></div>
+      <div class="ai-block"><h5>4. Toàn bộ nội dung cuộc trò chuyện (Chỉ tiếng người)</h5><div>${escapeHtml(ai.go_bang || '')}</div></div>
     `;
   }
 
@@ -1115,23 +1288,37 @@ Trả về DUY NHẤT một JSON hợp lệ (tiếng Việt):
         audioPart = { file_data: { mime_type: mimeType, file_uri: await uploadToGeminiFilesAPI(au.blob, mimeType, apiKey, au.title) } };
       }
 
-      statusEl.textContent = 'AI đang gỡ băng & tóm tắt đề xuất y tế...';
+      statusEl.textContent = 'AI đang lọc tạp âm và gỡ băng đầy đủ cuộc trò chuyện...';
       const bmText = (au.bookmarks || []).length
-        ? '\nCác mốc đánh dấu:\n' + au.bookmarks.map((b) => `- [${formatTime(b.time)}] ${b.tag}: ${b.note || ''}`).join('\n')
+        ? '\nCác mốc quan trọng đã đánh dấu:\n' + au.bookmarks.map((b) => `- [${formatTime(b.time)}] ${b.tag}: ${b.note || ''}`).join('\n')
         : '';
 
-      const prompt = `Bạn là trợ lý khảo sát thiết bị y tế. Thuật ngữ cần chú ý: ${vocab}${bmText}
-Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
+      const prompt = `Bạn là chuyên gia kỹ thuật khảo sát thiết bị y tế tại Việt Nam. Bối cảnh bản ghi: "${au.contextLabel || 'Khảo sát chung'}".
+Từ điển chuyên ngành cần nhận diện chính xác: ${vocab}${bmText}
+
+YÊU CẦU QUAN TRỌNG CHO PHẦN GỠ BĂNG ("go_bang"):
+1. Ghi lại ĐẦY ĐỦ, CHI TIẾT toàn bộ nội dung lời nói của con người trong cuộc trò chuyện, KHÔNG tóm tắt lược bỏ ý.
+2. CHỈ ghi tiếng người nói; BỎ QUA HOÀN TOÀN mọi tạp âm, tiếng ồn nền, tiếng máy móc, tiếng bước chân, tiếng đóng cửa, tiếng sột soạt, tiếng ho/hắng giọng, từ đệm vô nghĩa hoặc khoảng lặng.
+3. Phân vai rõ ràng theo từng lượt nói xuống dòng (VD: "[Người khảo sát]: ..." và "[Đơn vị / Bác sĩ]: ...").
+
+Trả về DUY NHẤT một đối tượng JSON hợp lệ (tiếng Việt):
 {
-  "thuc_trang": "Thực trạng máy móc & nhân lực",
-  "de_xuat_mua": [{ "ten_thiet_bi": "Tên máy", "so_luong": "SL", "ly_do_ghi_chu": "Lý do" }],
-  "ha_tang_luu_y": "Hạ tầng, nguồn điện, kế hoạch",
-  "go_bang": "Bản gỡ băng chi tiết"
+  "thuc_trang": "Tóm tắt thực trạng thiết bị hiện có, hỏng hóc, thiếu vật tư và nhân lực",
+  "de_xuat_mua": [
+    {
+      "ten_thiet_bi": "Tên thiết bị y tế đề xuất",
+      "so_luong": "Số lượng (hoặc 'Chưa nêu rõ')",
+      "muc_uu_tien": "Cấp thiết / Trung hạn (1-3 năm) / Dài hạn",
+      "ly_do_ghi_chu": "Yêu cầu cấu hình, lý do cần mua, kết nối HIS/LIS nếu có"
+    }
+  ],
+  "ha_tang_luu_y": "Diện tích phòng, nguồn điện, kế hoạch ngân sách 3-5 năm và các lưu ý khác",
+  "go_bang": "Bản gỡ băng đầy đủ lời thoại tiếng người đã phân vai, bỏ hoàn toàn tạp âm"
 }`;
 
       const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts: [audioPart, { text: prompt }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } })
+        body: JSON.stringify({ contents: [{ parts: [audioPart, { text: prompt }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.15 } })
       });
       if (!res.ok) throw new Error(`Lỗi API (${res.status})`);
       const data = await res.json();
@@ -1144,14 +1331,85 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       await dbPut('audios', au);
       renderAiOutput(parsed);
       renderAudios();
-      statusEl.textContent = 'Hoàn tất phân tích AI!';
-      showToast('Đã phân tích & lưu kết quả!');
+      statusEl.textContent = 'Hoàn tất gỡ băng & phân tích AI!';
+      showToast('Đã gỡ băng xong toàn bộ cuộc trò chuyện!');
     } catch (err) {
       statusEl.textContent = 'Lỗi: ' + err.message;
     } finally { btn.disabled = false; }
   }
 
-  // ==================== XUẤT ZIP (CÂY THƯ MỤC: KHOA_PHONG / TEN_MAY / ANH) ====================
+  // ==================== AI TỔNG HỢP TOÀN ĐƠN VỊ ====================
+  function renderUnitMasterOutput(text) {
+    const out = $('unit-ai-output');
+    if (!text) { out.innerHTML = ''; return; }
+    out.innerHTML = `<div class="ai-block">${escapeHtml(text)}</div>`;
+  }
+
+  async function runUnitMasterSummary() {
+    const { apiKey, model } = getSettings();
+    if (!apiKey) { showToast('Vui lòng nhập Gemini API Key trong Cài đặt ⚙️'); return; }
+    const sv = state.currentSurvey;
+    const devices = await dbGetByIndex('devices', 'surveyId', sv.id);
+    const audios = await dbGetByIndex('audios', 'surveyId', sv.id);
+
+    const statusEl = $('unit-ai-status');
+    const btn = $('btn-unit-ai-summary');
+    btn.disabled = true;
+    statusEl.classList.remove('hidden');
+    statusEl.textContent = '✨ AI đang tổng hợp dữ liệu toàn đơn vị...';
+
+    try {
+      const devSummary = devices.map((d) =>
+        `- [${d.roomName}] ${d.name} | Tình trạng: ${STATUS_LABELS[d.status] || 'Tốt'} | S/N: ${d.serial || '—'} | Ghi chú: ${d.note || '—'}`
+      ).join('\n');
+
+      const infraSummary = (sv.rooms || []).map((r) => {
+        const passed = Object.keys(INFRA_LABELS).filter((k) => r.infra?.[k]).map((k) => INFRA_LABELS[k]).join(', ');
+        return `- ${r.name}: ${passed || 'Chưa đánh giá'}${r.infraNote ? ' | ' + r.infraNote : ''}`;
+      }).join('\n');
+
+      const audioSummary = audios.map((a, i) => {
+        if (!a.aiResult) return `- Ghi âm ${i + 1} (${a.title}): Chưa phân tích AI`;
+        const props = (a.aiResult.de_xuat_mua || []).map((p) => `${p.ten_thiet_bi} (SL: ${p.so_luong}, ${p.muc_uu_tien}): ${p.ly_do_ghi_chu}`).join('; ');
+        return `- Ghi âm ${i + 1} [${a.contextLabel || ''}] ${a.title}:\n  + Thực trạng: ${a.aiResult.thuc_trang}\n  + Đề xuất: ${props}\n  + Hạ tầng: ${a.aiResult.ha_tang_luu_y}`;
+      }).join('\n\n');
+
+      const prompt = `Bạn là kỹ sư trưởng khảo sát trang thiết bị y tế. Hãy tổng hợp toàn bộ dữ liệu khảo sát sau của đơn vị "${sv.name}" (Ngày: ${sv.date}, Quy mô: ${sv.scaleInfo || 'Chưa rõ'}, Đầu mối: ${sv.contactName || ''}) thành một BÁO CÁO TỔNG HỢP KHẢO SÁT chuyên nghiệp, rõ ràng bằng tiếng Việt gồm 4 phần:
+1. Tổng quan đơn vị & Hạ tầng phòng máy
+2. Đánh giá thực trạng thiết bị hiện có (nhấn mạnh các máy cũ/hỏng cần thay thế)
+3. Danh mục đề xuất đầu tư mua sắm hợp nhất (phân nhóm theo mức độ ưu tiên: Cấp thiết / Trung hạn / Dài hạn, tránh trùng lặp giữa các cuộc họp)
+4. Kiến nghị triển khai kỹ thuật (nguồn điện, UPS, kết nối HIS/LIS, mặt bằng)
+
+DỮ LIỆU THIẾT BỊ HIỆN CÓ:
+${devSummary || '(Chưa có)'}
+
+DỮ LIỆU HẠ TẦNG KHOA PHÒNG:
+${infraSummary || '(Chưa có)'}
+
+DỮ LIỆU TỪ CÁC CUỘC TRAO ĐỔI (GHI ÂM):
+${audioSummary || '(Chưa có)'}`;
+
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.25 } })
+      });
+      if (!res.ok) throw new Error(`Lỗi API (${res.status})`);
+      const data = await res.json();
+      const report = (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+
+      sv.masterReport = report;
+      await dbPut('surveys', sv);
+      renderUnitMasterOutput(report);
+      statusEl.classList.add('hidden');
+      showToast('Đã tạo xong Báo cáo tổng hợp toàn đơn vị!');
+    } catch (err) {
+      statusEl.textContent = 'Lỗi: ' + err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // ==================== XUẤT ZIP + EXCEL + MARKDOWN ====================
   async function buildExportZipBlob() {
     if (typeof JSZip === 'undefined' || typeof XLSX === 'undefined') {
       throw new Error('Thư viện xuất file chưa sẵn sàng.');
@@ -1165,7 +1423,6 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
     const zip = new JSZip();
     const safeUnit = sanitizeFileName(sv.name);
     const root = zip.folder(`${safeUnit}_${sv.date || todayStr()}`);
-
     const photoRoot = root.folder('Anh_KhoaPhong');
     const equipRows = [];
     const infraRows = [];
@@ -1175,63 +1432,44 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       const rmDevices = devices.filter((d) => d.roomId === rm.id);
       const rmLegacyPhotos = photos.filter((p) => p.roomId === rm.id && !p.deviceId);
 
-      const infraObj = rm.infra || {};
-      const infraPassed = Object.keys(INFRA_LABELS).filter((k) => infraObj[k]).map((k) => INFRA_LABELS[k]).join(', ');
+      const infraPassed = Object.keys(INFRA_LABELS).filter((k) => rm.infra?.[k]).map((k) => INFRA_LABELS[k]).join(', ');
       infraRows.push({
-        'Khoa / Phòng': rm.name,
-        'Trạng thái': rm.done ? 'Đã xong' : 'Chưa xong',
-        'Số thiết bị': rmDevices.length,
-        'Hạ tầng đạt': infraPassed,
-        'Ghi chú hạ tầng': rm.infraNote || ''
+        'Khoa / Phòng': rm.name, 'Trạng thái': rm.done ? 'Đã xong' : 'Chưa xong',
+        'Số thiết bị': rmDevices.length, 'Hạ tầng đạt': infraPassed, 'Ghi chú hạ tầng': rm.infraNote || ''
       });
 
-      // Đóng gói từng thư mục máy bên trong thư mục phòng
       for (const dev of rmDevices) {
         const devPhotos = photos.filter((p) => p.deviceId === dev.id).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
         const devFolder = rmFolder.folder(sanitizeFileName(dev.name));
         const fileNames = [];
-
         for (let i = 0; i < devPhotos.length; i++) {
-          const ph = devPhotos[i];
-          const dataUrl = await ensurePhotoDataUrl(ph);
+          const dataUrl = await ensurePhotoDataUrl(devPhotos[i]);
           const { base64 } = dataUrlToBase64Parts(dataUrl);
           const fname = `${sanitizeFileName(dev.name)}_${String(i + 1).padStart(2, '0')}.jpg`;
           if (base64) devFolder.file(fname, base64, { base64: true });
           fileNames.push(fname);
         }
-
         equipRows.push({
-          'Khoa / Phòng': rm.name,
-          'Tên máy / Model': dev.name,
-          'Số Serial': dev.serial || '',
-          'Tình trạng': STATUS_LABELS[dev.status] || 'Đang dùng tốt',
-          'Ghi chú': dev.note || '',
-          'Số ảnh': devPhotos.length,
-          'Thư mục / File ảnh': `${sanitizeFileName(rm.name)}/${sanitizeFileName(dev.name)} (${fileNames.join(', ')})`
+          'Khoa / Phòng': rm.name, 'Tên máy / Model': dev.name, 'Số Serial': dev.serial || '',
+          'Tình trạng': STATUS_LABELS[dev.status] || 'Đang dùng tốt', 'Ghi chú': dev.note || '',
+          'Số ảnh': devPhotos.length, 'Thư mục ảnh': `${sanitizeFileName(rm.name)}/${sanitizeFileName(dev.name)}`
         });
       }
 
-      // Ảnh lẻ (nếu có từ phiên bản cũ)
       for (const ph of rmLegacyPhotos) {
-        const dataUrl = await ensurePhotoDataUrl(ph);
-        const { base64 } = dataUrlToBase64Parts(dataUrl);
+        const { base64 } = dataUrlToBase64Parts(await ensurePhotoDataUrl(ph));
         if (base64) rmFolder.file(ph.fileName, base64, { base64: true });
-        equipRows.push({
-          'Khoa / Phòng': rm.name,
-          'Tên máy / Model': ph.model || '(Ảnh lẻ)',
-          'Số Serial': ph.serial || '',
-          'Tình trạng': STATUS_LABELS[ph.status] || 'Đang dùng tốt',
-          'Ghi chú': ph.note || '',
-          'Số ảnh': 1,
-          'Thư mục / File ảnh': `${sanitizeFileName(rm.name)}/${ph.fileName}`
-        });
       }
     }
 
     const audioFolder = root.folder('GhiAm');
     const proposalRows = [];
     const audioSummaryRows = [];
-    let mdContent = `# BÁO CÁO KHẢO SÁT THIẾT BỊ Y TẾ\n\n- **Đơn vị:** ${sv.name}\n- **Ngày khảo sát:** ${sv.date || ''}\n- **Đầu mối:** ${sv.contactName || ''} (${sv.contactPhone || ''})\n- **Quy mô:** ${sv.scaleInfo || ''}\n- **Ghi chú chung:** ${sv.notes || ''}\n\n`;
+    let mdContent = `# BÁO CÁO KHẢO SÁT THIẾT BỊ Y TẾ\n\n- **Đơn vị:** ${sv.name}\n- **Ngày khảo sát:** ${sv.date || ''}\n- **Đầu mối:** ${sv.contactName || ''} (${sv.contactPhone || ''})\n- **Quy mô:** ${sv.scaleInfo || ''}\n\n`;
+
+    if (sv.masterReport) {
+      mdContent += `## BÁO CÁO TỔNG HỢP TOÀN ĐƠN VỊ (AI)\n\n${sv.masterReport}\n\n---\n\n`;
+    }
 
     for (let i = 0; i < audios.length; i++) {
       const au = audios[i];
@@ -1240,23 +1478,26 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       audioFolder.file(auFileName, au.blob);
 
       const bmLines = (au.bookmarks || []).map((b) => `[${formatTime(b.time)}] (${b.tag}) ${b.note || ''}`).join('\n');
-      (au.bookmarks || []).filter((b) => b.tag === 'Đề xuất mua').forEach((b) => {
-        proposalRows.push({ 'Nguồn': `Bookmark [${formatTime(b.time)}]`, 'Thiết bị đề xuất': b.note || '(Nghe lại)', 'Số lượng': '', 'Lý do': '' });
-      });
       if (au.aiResult && Array.isArray(au.aiResult.de_xuat_mua)) {
         au.aiResult.de_xuat_mua.forEach((d) => {
-          proposalRows.push({ 'Nguồn': `AI - ${au.title}`, 'Thiết bị đề xuất': d.ten_thiet_bi || '', 'Số lượng': d.so_luong || '', 'Lý do': d.ly_do_ghi_chu || '' });
+          proposalRows.push({
+            'Nguồn': `${au.contextLabel || ''} - ${au.title}`,
+            'Thiết bị đề xuất': d.ten_thiet_bi || '',
+            'Số lượng': d.so_luong || '',
+            'Mức ưu tiên': d.muc_uu_tien || '',
+            'Cấu hình / Lý do': d.ly_do_ghi_chu || ''
+          });
         });
       }
       audioSummaryRows.push({
-        'Tên bản ghi': au.title, 'File': auFileName, 'Bookmark': bmLines,
-        'Thực trạng (AI)': au.aiResult?.thuc_trang || '', 'Hạ tầng (AI)': au.aiResult?.ha_tang_luu_y || ''
+        'Tên bản ghi': au.title, 'Bối cảnh': au.contextLabel || '', 'File': auFileName,
+        'Bookmark': bmLines, 'Thực trạng (AI)': au.aiResult?.thuc_trang || '', 'Hạ tầng (AI)': au.aiResult?.ha_tang_luu_y || ''
       });
-      mdContent += `## Ghi âm ${i + 1}: ${au.title}\n\n`;
+      mdContent += `## Ghi âm ${i + 1}: ${au.title} (${au.contextLabel || ''})\n\n`;
       if (au.aiResult) {
-        mdContent += `### Thực trạng\n${au.aiResult.thuc_trang || ''}\n\n### Đề xuất\n` +
-          (au.aiResult.de_xuat_mua || []).map((d) => `- **${d.ten_thiet_bi}** (${d.so_luong || '—'}): ${d.ly_do_ghi_chu || ''}`).join('\n') +
-          `\n\n### Gỡ băng\n${au.aiResult.go_bang || ''}\n\n---\n\n`;
+        mdContent += `### Thực trạng\n${au.aiResult.thuc_trang || ''}\n\n### Đề xuất đầu tư\n` +
+          (au.aiResult.de_xuat_mua || []).map((d) => `- **${d.ten_thiet_bi}** (SL: ${d.so_luong || '—'} | ${d.muc_uu_tien || '—'}): ${d.ly_do_ghi_chu || ''}`).join('\n') +
+          `\n\n### Toàn bộ nội dung cuộc trò chuyện (Chỉ tiếng người)\n${au.aiResult.go_bang || ''}\n\n---\n\n`;
       }
     }
 
@@ -1270,14 +1511,13 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       { 'Hạng mục': 'Tổng số thiết bị', 'Nội dung': devices.length },
       { 'Hạng mục': 'Tổng số ảnh', 'Nội dung': photos.length }
     ]), 'ThongTinChung');
-
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(equipRows.length ? equipRows : [{ 'Thông báo': 'Chưa có thiết bị' }]), 'DanhSachThietBi');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(infraRows.length ? infraRows : [{ 'Thông báo': 'Chưa có phòng' }]), 'HaTang_KhoaPhong');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(proposalRows.length ? proposalRows : [{ 'Thông báo': 'Chưa có đề xuất' }]), 'DeXuatMuaSam');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(audioSummaryRows.length ? audioSummaryRows : [{ 'Thông báo': 'Chưa có ghi âm' }]), 'GhiAm_TomTat');
 
     root.file(`01_BaoCao_${safeUnit}.xlsx`, XLSX.write(wb, { bookType: 'xlsx', type: 'array' }));
-    root.file(`02_TomTat_GhiAm_${safeUnit}.md`, mdContent);
+    root.file(`02_NoiDung_GhiAm_${safeUnit}.md`, mdContent);
 
     return {
       zipBlob: await zip.generateAsync({ type: 'blob' }),
@@ -1295,9 +1535,7 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
         const file = new File([zipBlob], zipName, { type: 'application/zip' });
         if (navigator.canShare({ files: [file] })) {
           await navigator.share({ title: zipName, files: [file] });
-          prog.classList.add('hidden');
-          closeModal('modal-export');
-          return;
+          prog.classList.add('hidden'); closeModal('modal-export'); return;
         }
       }
       const url = URL.createObjectURL(zipBlob);
@@ -1305,8 +1543,7 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       a.href = url; a.download = zipName;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
-      prog.classList.add('hidden');
-      closeModal('modal-export');
+      prog.classList.add('hidden'); closeModal('modal-export');
       showToast('Đã xuất xong ' + zipName);
     } catch (err) { prog.textContent = 'Lỗi xuất dữ liệu: ' + err.message; }
   }
@@ -1335,7 +1572,6 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       };
     });
 
-    // Điều hướng
     $('btn-open-settings').onclick = () => {
       const s = getSettings();
       $('set-api-key').value = s.apiKey;
@@ -1349,7 +1585,6 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
     $('btn-back-detail').onclick = () => { renderRooms(); switchView('view-detail'); };
     $('btn-back-room').onclick = () => { renderRoomDevices(); switchView('view-room'); };
 
-    // Tạo & Sửa hồ sơ
     $('btn-new-survey').onclick = () => {
       $('form-new-survey').reset();
       $('new-survey-date').value = todayStr();
@@ -1357,12 +1592,11 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
     };
     $('form-new-survey').onsubmit = async (e) => {
       e.preventDefault();
-      const tplKey = $('new-survey-template').value;
-      const rooms = (ROOM_TEMPLATES[tplKey] || []).map((name) => ({ id: uid(), name, done: false, infra: {}, infraNote: '' }));
+      const rooms = (ROOM_TEMPLATES[$('new-survey-template').value] || []).map((name) => ({ id: uid(), name, done: false, infra: {}, infraNote: '' }));
       const sv = {
         id: uid(), name: $('new-survey-name').value.trim(), date: $('new-survey-date').value || todayStr(),
         contactName: $('new-survey-contact').value.trim(), contactPhone: $('new-survey-phone').value.trim(),
-        scaleInfo: $('new-survey-scale').value.trim(), notes: '', rooms, createdAt: Date.now()
+        scaleInfo: $('new-survey-scale').value.trim(), notes: '', masterReport: '', rooms, createdAt: Date.now()
       };
       await dbPut('surveys', sv);
       closeModal('modal-survey');
@@ -1393,7 +1627,7 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       showToast('Đã xóa hồ sơ');
     };
 
-    // Thêm / Sửa phòng + AI đọc biển cửa phòng
+    // Phòng
     $('btn-add-room').onclick = () => {
       state.editingRoomId = null;
       $('modal-room-title').textContent = 'Thêm khoa / phòng mới';
@@ -1413,23 +1647,15 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       openModal('modal-room');
     };
     $('input-ai-room-sign').onchange = async (e) => {
-      const file = e.target.files[0];
-      e.target.value = '';
+      const file = e.target.files[0]; e.target.value = '';
       if (!file) return;
       const st = $('ai-room-sign-status');
-      st.classList.remove('hidden');
-      st.textContent = '✨ AI đang đọc biển tên phòng...';
+      st.classList.remove('hidden'); st.textContent = '✨ AI đang đọc biển tên phòng...';
       try {
-        const dataUrl = await compressImageToDataUrl(file);
-        const res = await aiReadRoomSign(dataUrl);
-        if (res.room_name) {
-          $('input-room-name').value = res.room_name;
-          showToast('AI đã điền: ' + res.room_name);
-        }
+        const res = await aiReadRoomSign(await compressImageToDataUrl(file));
+        if (res.room_name) { $('input-room-name').value = res.room_name; showToast('AI đã điền: ' + res.room_name); }
         st.classList.add('hidden');
-      } catch (err) {
-        st.textContent = 'Lỗi AI: ' + err.message;
-      }
+      } catch (err) { st.textContent = 'Lỗi AI: ' + err.message; }
     };
     $('form-room').onsubmit = async (e) => {
       e.preventDefault();
@@ -1448,7 +1674,7 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       showToast('Đã lưu phòng');
     };
     $('btn-delete-room').onclick = async () => {
-      if (!confirm('Xóa phòng này cùng toàn bộ thư mục máy và ảnh bên trong?')) return;
+      if (!confirm('Xóa phòng này cùng toàn bộ máy và ảnh bên trong?')) return;
       const rid = state.editingRoomId;
       for (const d of await dbGetByIndex('devices', 'roomId', rid)) await dbDelete('devices', d.id);
       for (const p of await dbGetByIndex('photos', 'roomId', rid)) await dbDelete('photos', p.id);
@@ -1488,29 +1714,23 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       infraTimer = setTimeout(async () => { await dbPut('surveys', state.currentSurvey); renderRoomInfra(rm); }, 400);
     };
 
-    // Thêm / Sửa Thư mục Máy + AI chụp tem máy
+    // Máy & Ảnh
     $('btn-add-device').onclick = () => openDeviceModal(null);
     $('btn-edit-device-menu').onclick = () => openDeviceModal(state.currentDevice);
+    $('btn-device-voicenote').onclick = toggleDeviceVoiceNote;
     $('input-ai-quick-device').onchange = async (e) => {
-      const file = e.target.files[0];
-      e.target.value = '';
+      const file = e.target.files[0]; e.target.value = '';
       if (file) await handleQuickAiCreateDevice(file);
     };
     $('input-quick-device-cam').onchange = async (e) => {
-      if (e.target.files.length && state.quickCamDeviceId) {
-        await addPhotosToDevice(e.target.files, state.quickCamDeviceId);
-      }
-      e.target.value = '';
-      state.quickCamDeviceId = null;
+      if (e.target.files.length && state.quickCamDeviceId) await addPhotosToDevice(e.target.files, state.quickCamDeviceId);
+      e.target.value = ''; state.quickCamDeviceId = null;
     };
-
     $('input-ai-device-tag').onchange = async (e) => {
-      const file = e.target.files[0];
-      e.target.value = '';
+      const file = e.target.files[0]; e.target.value = '';
       if (!file) return;
       const st = $('ai-device-tag-status');
-      st.classList.remove('hidden');
-      st.textContent = '✨ AI đang đọc tên máy, Model & Serial...';
+      st.classList.remove('hidden'); st.textContent = '✨ AI đang đọc tên máy, Model & Serial...';
       try {
         const rm = state.currentSurvey.rooms.find((r) => r.id === state.currentRoomId);
         const dataUrl = await compressImageToDataUrl(file);
@@ -1520,16 +1740,10 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
         if (info.serial) $('dev-serial').value = info.serial;
         if (info.note) $('dev-note').value = info.note;
         st.classList.add('hidden');
-        showToast('AI đã điền thông tin máy! Bấm Lưu để tạo thư mục.');
-      } catch (err) {
-        st.textContent = 'Lỗi AI: ' + err.message;
-      }
+        showToast('AI đã điền thông tin máy!');
+      } catch (err) { st.textContent = 'Lỗi AI: ' + err.message; }
     };
-
-    document.querySelectorAll('#dev-status-group .status-pill').forEach((b) => {
-      b.onclick = () => setModalDeviceStatus(b.dataset.status);
-    });
-
+    document.querySelectorAll('#dev-status-group .status-pill').forEach((b) => { b.onclick = () => setModalDeviceStatus(b.dataset.status); });
     $('form-device').onsubmit = async (e) => {
       e.preventDefault();
       const name = $('dev-name').value.trim();
@@ -1540,10 +1754,8 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       if (state.editingDeviceId) {
         const dev = await dbGet('devices', state.editingDeviceId);
         if (dev) {
-          dev.name = name;
-          dev.status = selSt;
-          dev.serial = $('dev-serial').value.trim();
-          dev.note = $('dev-note').value.trim();
+          dev.name = name; dev.status = selSt;
+          dev.serial = $('dev-serial').value.trim(); dev.note = $('dev-note').value.trim();
           await dbPut('devices', dev);
           if (state.pendingDevicePhotoDataUrl) {
             const existing = await dbGetByIndex('photos', 'deviceId', dev.id);
@@ -1559,21 +1771,18 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
           renderDeviceSummaryCard(dev);
           await renderDevicePhotos();
         }
-        closeModal('modal-device');
-        showToast('Đã cập nhật thư mục máy!');
+        closeModal('modal-device'); showToast('Đã cập nhật máy!');
       } else {
         const newDev = {
           id: uid(), surveyId: state.currentSurvey.id, roomId: rm.id, roomName: rm.name,
-          name, status: selSt, serial: $('dev-serial').value.trim(), note: $('dev-note').value.trim(),
-          createdAt: Date.now()
+          name, status: selSt, serial: $('dev-serial').value.trim(), note: $('dev-note').value.trim(), createdAt: Date.now()
         };
         await dbPut('devices', newDev);
         if (state.pendingDevicePhotoDataUrl) {
           await dbPut('photos', {
             id: uid(), surveyId: newDev.surveyId, roomId: newDev.roomId, roomName: newDev.roomName,
             deviceId: newDev.id, deviceName: newDev.name,
-            fileName: `${sanitizeFileName(newDev.name)}_01.jpg`,
-            dataUrl: state.pendingDevicePhotoDataUrl, note: 'Ảnh tem máy', createdAt: Date.now()
+            fileName: `${sanitizeFileName(newDev.name)}_01.jpg`, dataUrl: state.pendingDevicePhotoDataUrl, note: 'Ảnh tem máy', createdAt: Date.now()
           });
         }
         closeModal('modal-device');
@@ -1582,53 +1791,32 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       }
       state.pendingDevicePhotoDataUrl = null;
     };
-
     $('btn-delete-device').onclick = async () => {
       if (!confirm('Xóa thư mục máy này và toàn bộ ảnh bên trong?')) return;
       const did = state.editingDeviceId;
       for (const p of await dbGetByIndex('photos', 'deviceId', did)) await dbDelete('photos', p.id);
       await dbDelete('devices', did);
-      state.currentDevice = null;
-      closeModal('modal-device');
-      await renderRoomDevices();
-      switchView('view-room');
-      showToast('Đã xóa thư mục máy');
+      state.currentDevice = null; closeModal('modal-device');
+      await renderRoomDevices(); switchView('view-room'); showToast('Đã xóa máy');
     };
-
-    // Trong màn hình chi tiết 1 máy
     document.querySelectorAll('#device-view-status-row .q-status').forEach((btn) => {
       btn.onclick = async () => {
-        const dev = state.currentDevice;
-        if (!dev) return;
-        dev.status = btn.dataset.devSt;
-        await dbPut('devices', dev);
-        renderDeviceSummaryCard(dev);
+        if (!state.currentDevice) return;
+        state.currentDevice.status = btn.dataset.devSt;
+        await dbPut('devices', state.currentDevice);
+        renderDeviceSummaryCard(state.currentDevice);
       };
     });
-    $('input-device-camera').onchange = async (e) => {
-      await addPhotosToDevice(e.target.files, null);
-      e.target.value = '';
-    };
-    $('input-device-gallery').onchange = async (e) => {
-      await addPhotosToDevice(e.target.files, null);
-      e.target.value = '';
-    };
+    $('input-device-camera').onchange = async (e) => { await addPhotosToDevice(e.target.files, null); e.target.value = ''; };
+    $('input-device-gallery').onchange = async (e) => { await addPhotosToDevice(e.target.files, null); e.target.value = ''; };
 
-    // Modal ảnh chi tiết
     $('btn-ai-scan-single').onclick = async () => {
       const ph = await dbGet('photos', state.editingPhotoId);
       if (!ph) return;
       const btn = $('btn-ai-scan-single');
-      btn.disabled = true;
-      btn.textContent = '⏳ AI đang đọc tem máy...';
-      try {
-        await runAiUpdateDeviceFromPhoto(ph);
-      } catch (err) {
-        showToast(err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '✨ AI đọc tem ảnh này & cập nhật tên thư mục máy';
-      }
+      btn.disabled = true; btn.textContent = '⏳ AI đang đọc tem máy...';
+      try { await runAiUpdateDeviceFromPhoto(ph); } catch (err) { showToast(err.message); }
+      finally { btn.disabled = false; btn.textContent = '✨ AI đọc tem ảnh này & cập nhật tên thư mục máy'; }
     };
     $('form-photo-detail').onsubmit = async (e) => {
       e.preventDefault();
@@ -1637,73 +1825,118 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
       ph.note = $('photo-note').value.trim();
       await dbPut('photos', ph);
       closeModal('modal-photo');
-      if (state.currentDevice) await renderDevicePhotos();
-      else await renderRoomDevices();
+      if (state.currentDevice) await renderDevicePhotos(); else await renderRoomDevices();
       showToast('Đã lưu ghi chú ảnh');
     };
     $('btn-delete-photo').onclick = async () => {
       if (!confirm('Xóa ảnh này?')) return;
       await dbDelete('photos', state.editingPhotoId);
       closeModal('modal-photo');
-      if (state.currentDevice) await renderDevicePhotos();
-      else await renderRoomDevices();
-      updateStorageInfo();
-      showToast('Đã xóa ảnh');
+      if (state.currentDevice) await renderDevicePhotos(); else await renderRoomDevices();
+      updateStorageInfo(); showToast('Đã xóa ảnh');
     };
 
-    // Nút micro
+    // Micro nói thành chữ
     $('btn-mic-room-name').onclick = (e) => startVoiceInput('input-room-name', e.currentTarget);
     $('btn-mic-infra').onclick = (e) => startVoiceInput('room-infra-note', e.currentTarget);
     $('btn-mic-dev-name').onclick = (e) => startVoiceInput('dev-name', e.currentTarget);
     $('btn-mic-dev-note').onclick = (e) => startVoiceInput('dev-note', e.currentTarget);
     $('btn-mic-photo-note').onclick = (e) => startVoiceInput('photo-note', e.currentTarget);
 
-    // Ghi âm & Bookmark
+    // Ghi âm nâng cao + Khôi phục nháp + Dimmer
     $('btn-start-record').onclick = startRecording;
+    $('btn-pause-record').onclick = togglePauseRecording;
+    $('btn-dim-screen').onclick = () => $('dimmer-overlay').classList.remove('hidden');
+    $('btn-wake-screen').onclick = () => $('dimmer-overlay').classList.add('hidden');
     $('btn-stop-record').onclick = () => stopRecording(true);
     $('btn-cancel-record').onclick = () => { if (confirm('Hủy bỏ bản ghi âm đang thu?')) stopRecording(false); };
+
     document.querySelectorAll('[data-tag]').forEach((btn) => {
       btn.onclick = () => {
-        const elapsed = (Date.now() - state.recStartTime) / 1000;
-        state.recBookmarks.push({ id: uid(), time: elapsed, tag: btn.dataset.tag, note: $('rec-bm-note').value.trim() });
+        addLiveBookmark(btn.dataset.tag, $('rec-bm-note').value.trim());
         $('rec-bm-note').value = '';
-        renderRecorderBookmarks();
-        showToast(`Đã đánh dấu ${btn.dataset.tag} tại ${formatTime(elapsed)}`);
       };
     });
+    document.querySelectorAll('[data-dim-tag]').forEach((btn) => {
+      btn.onclick = () => addLiveBookmark(btn.dataset.dimTag, '');
+    });
+
+    $('btn-recover-draft').onclick = async () => {
+      const draft = await dbGet('rec_drafts', 'active_draft');
+      if (!draft || !draft.chunks?.length) return;
+      await dbPut('audios', {
+        id: uid(), surveyId: draft.surveyId, title: `${draft.title} (Khôi phục)`,
+        contextLabel: draft.contextLabel || 'Khảo sát chung',
+        blob: new Blob(draft.chunks, { type: draft.mimeType || 'audio/mp4' }),
+        mimeType: draft.mimeType || 'audio/mp4',
+        duration: draft.duration || 0, bookmarks: draft.bookmarks || [], aiResult: null, createdAt: Date.now()
+      });
+      await dbDelete('rec_drafts', 'active_draft');
+      await checkInterruptedDraft();
+      await renderAudios();
+      showToast('Đã khôi phục bản ghi âm thành công!');
+    };
+    $('btn-discard-draft').onclick = async () => {
+      await dbDelete('rec_drafts', 'active_draft');
+      await checkInterruptedDraft();
+    };
+
     $('input-import-audio').onchange = async (e) => {
       if (e.target.files[0]) await importAudioFile(e.target.files[0]);
       e.target.value = '';
     };
-    document.querySelectorAll('[data-play-tag]').forEach((btn) => {
-      btn.onclick = async () => {
-        const au = await dbGet('audios', state.currentAudioId);
-        if (!au) return;
-        const t = $('audio-player').currentTime || 0;
-        au.bookmarks = au.bookmarks || [];
-        au.bookmarks.push({ id: uid(), time: t, tag: btn.dataset.playTag, note: $('play-bm-note').value.trim() });
-        await dbPut('audios', au);
-        $('play-bm-note').value = '';
-        renderAudioBookmarks(au);
-        renderAudios();
-        showToast(`Đã lưu mốc tại ${formatTime(t)}`);
-      };
-    });
     $('btn-run-ai').onclick = runGeminiAudioAnalysis;
+    $('btn-unit-ai-summary').onclick = runUnitMasterSummary;
+    $('btn-copy-transcript').onclick = async () => {
+      const au = await dbGet('audios', state.currentAudioId);
+      const txt = au?.aiResult?.go_bang || '';
+      if (!txt) { showToast('Chưa có bản gỡ băng để sao chép.'); return; }
+      try { await navigator.clipboard.writeText(txt); showToast('Đã sao chép toàn bộ lời thoại!'); }
+      catch (_) { showToast('Không thể sao chép tự động trên trình duyệt này.'); }
+    };
     $('btn-delete-audio').onclick = async () => {
       if (!confirm('Xóa bản ghi âm này?')) return;
       $('audio-player').pause();
       await dbDelete('audios', state.currentAudioId);
       closeModal('modal-audio');
       await renderAudios();
-      updateStorageInfo();
-      showToast('Đã xóa bản ghi âm');
+      updateStorageInfo(); showToast('Đã xóa bản ghi âm');
     };
 
-    // Xuất & Cài đặt
+    // Xuất dữ liệu & Lưu toàn bộ ảnh về mục Ảnh iPhone
     $('btn-open-export').onclick = () => { $('export-progress').classList.add('hidden'); openModal('modal-export'); };
     $('btn-export-download').onclick = () => handleExport('download');
     $('btn-export-share').onclick = () => handleExport('share');
+    $('btn-export-photos').onclick = async () => {
+      const prog = $('export-progress');
+      prog.classList.remove('hidden');
+      prog.textContent = 'Đang chuẩn bị ảnh để lưu vào mục Ảnh iPhone...';
+      try {
+        const photos = await dbGetByIndex('photos', 'surveyId', state.currentSurvey.id);
+        if (!photos.length) { prog.classList.add('hidden'); showToast('Hồ sơ này chưa có ảnh nào.'); return; }
+        const files = [];
+        for (const ph of photos) {
+          const dataUrl = await ensurePhotoDataUrl(ph);
+          const { mimeType, base64 } = dataUrlToBase64Parts(dataUrl);
+          if (!base64) continue;
+          const bin = atob(base64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          files.push(new File([bytes], ph.fileName || `anh_${files.length + 1}.jpg`, { type: mimeType }));
+        }
+        if (navigator.canShare && navigator.canShare({ files })) {
+          prog.classList.add('hidden');
+          await navigator.share({ files });
+        } else {
+          prog.textContent = 'Trình duyệt không hỗ trợ lưu hàng loạt, hãy dùng nút Tải file .ZIP.';
+        }
+      } catch (err) {
+        prog.classList.add('hidden');
+        if (err.name !== 'AbortError') showToast('Lỗi: ' + err.message);
+      }
+    };
+
+    // Cài đặt
     $('form-settings').onsubmit = (e) => {
       e.preventDefault();
       localStorage.setItem('med_gemini_key', $('set-api-key').value.trim());
@@ -1720,30 +1953,20 @@ Trả về DUY NHẤT JSON hợp lệ (tiếng Việt):
     };
   }
 
-  window.addEventListener('DOMContentLoaded', async () => {
-    function fixIosTopBlur() {
-  const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
-  if (!isStandalone || document.getElementById('ios-top-blur-fix')) return;
-  const strip = document.createElement('div');
-  strip.id = 'ios-top-blur-fix';
-  strip.style.cssText = 'position:fixed;left:0;right:0;top:5px;height:30px;background:#ffffff;z-index:1;pointer-events:none;';
-  document.body.appendChild(strip);
-  requestAnimationFrame(() => {
+  function fixIosTopBlur() {
+    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
+    if (!isStandalone || document.getElementById('ios-top-blur-fix')) return;
+    const strip = document.createElement('div');
+    strip.id = 'ios-top-blur-fix';
+    strip.style.cssText = 'position:fixed;left:0;right:0;top:5px;height:30px;background:#ffffff;z-index:1;pointer-events:none;';
+    document.body.appendChild(strip);
     requestAnimationFrame(() => {
-      strip.style.top = '4px';
+      requestAnimationFrame(() => { strip.style.top = '4px'; });
     });
-  });
-}
-
-window.addEventListener('DOMContentLoaded', async () => {
-  fixIosTopBlur();
-  await openDB();
-  bindEvents();
-  await renderSurveys();
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('SW error:', err));
   }
-});
+
+  window.addEventListener('DOMContentLoaded', async () => {
+    fixIosTopBlur();
     await openDB();
     bindEvents();
     await renderSurveys();
