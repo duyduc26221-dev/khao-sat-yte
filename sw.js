@@ -1,4 +1,4 @@
-const CACHE_NAME = 'med-survey-pwa-v7';
+const CACHE_NAME = 'med-survey-pwa-v12';
 const ASSETS = [
   './',
   './index.html',
