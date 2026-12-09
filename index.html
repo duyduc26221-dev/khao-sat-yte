@@ -77,22 +77,43 @@
           <div id="room-list" class="room-grid"></div>
         </div>
 
-        <!-- Tab 2: Ghi âm & AI -->
+        <!-- Tab 2: Ghi âm & AI (Nâng cấp v12) -->
         <div id="tab-audios" class="tab-panel">
+          <!-- Cảnh báo khôi phục bản ghi bị gián đoạn -->
+          <div id="audio-recover-banner" class="recover-banner hidden">
+            <div class="recover-text">⚠️ Phát hiện bản ghi âm bị ngắt đột ngột chưa lưu!</div>
+            <div class="form-actions" style="margin-top:6px;">
+              <button type="button" class="btn-primary btn-small flex-1" id="btn-recover-draft">Khôi phục ngay</button>
+              <button type="button" class="btn-secondary btn-small" id="btn-discard-draft">Bỏ qua</button>
+            </div>
+          </div>
+
           <div class="audio-action-bar">
-            <button class="btn-primary flex-1" id="btn-start-record">🎙️ Ghi âm mới</button>
+            <button class="btn-primary flex-1" id="btn-start-record">🎙️ Ghi âm (Lọc ồn)</button>
             <label class="btn-secondary flex-1 file-btn">
               📂 Nhập file Ghi âm
               <input type="file" id="input-import-audio" accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.webm" hidden />
             </label>
           </div>
           <p class="hint-box">
-            Mẹo iPhone: Với cuộc họp dài hoặc cần tắt màn hình, hãy ghi bằng app <strong>Ghi âm</strong> mặc định rồi bấm <strong>Nhập file Ghi âm</strong> vào đây để đánh dấu mốc & phân tích AI.
+            Bộ lọc <strong>chỉ thu tiếng người</strong> tự động bật khi ghi và tự lưu nháp mỗi 15 giây. Khi họp lâu, hãy bấm <strong>🌙 Tối màn hình</strong> để tránh iPhone tự tắt micro.
           </p>
+
           <div id="audio-list" class="card-list"></div>
           <div id="audio-empty" class="empty-state hidden">
             <div class="empty-icon">🎙️</div>
             <p>Chưa có bản ghi âm nào cho đơn vị này.</p>
+          </div>
+
+          <!-- Khối AI Tổng hợp toàn đơn vị -->
+          <div class="master-ai-card">
+            <div class="ai-header">
+              <h4>📊 Báo cáo tổng hợp toàn đơn vị</h4>
+              <button type="button" class="btn-ai-small" id="btn-unit-ai-summary">✨ AI Tổng hợp</button>
+            </div>
+            <p class="muted-text" style="margin-bottom:6px;">Gộp toàn bộ ghi âm, danh sách máy cũ/hỏng và hạ tầng các phòng thành 1 bản báo cáo chung.</p>
+            <div id="unit-ai-status" class="progress-text hidden"></div>
+            <div id="unit-ai-output" class="ai-output"></div>
           </div>
         </div>
 
@@ -140,7 +161,6 @@
         <button class="icon-btn" id="btn-edit-room-menu" aria-label="Sửa phòng">✏️</button>
       </header>
 
-      <!-- Thanh thêm máy mới / Chụp tem AI tự tạo thư mục -->
       <div class="capture-bar">
         <label class="btn-ai-primary flex-1 file-btn big-btn">
           ✨ Chụp tem -> Tự tạo máy
@@ -152,7 +172,6 @@
       <main class="content">
         <div id="room-ai-loading" class="progress-text hidden">✨ AI đang đọc tem máy để tự tạo thư mục...</div>
 
-        <!-- Checklist Hạ tầng phòng -->
         <details class="infra-panel" id="room-infra-panel">
           <summary>⚡ Hạ tầng & Hiện trạng phòng <span id="infra-badge" class="pill-count">0/5 đạt</span></summary>
           <div class="infra-body">
@@ -170,7 +189,6 @@
           </div>
         </details>
 
-        <!-- Input ẩn dùng để chụp nhanh trực tiếp vào 1 thư mục máy -->
         <input type="file" id="input-quick-device-cam" accept="image/*" capture="environment" hidden />
 
         <div class="section-label">Thư mục thiết bị trong phòng:</div>
@@ -182,7 +200,6 @@
           <p>Bấm <strong>✨ Chụp tem -> Tự tạo máy</strong> để AI tự nhận diện tên máy & mở thư mục, hoặc bấm <strong>+ Thêm máy</strong> để chọn từ gợi ý.</p>
         </div>
 
-        <!-- Ảnh cũ chưa gom vào thư mục máy (nếu có từ bản cũ) -->
         <div id="legacy-photos-wrap" class="hidden" style="margin-top:18px;">
           <div class="section-label">Ảnh lẻ (từ phiên bản trước):</div>
           <div id="legacy-photo-list" class="photo-list"></div>
@@ -213,7 +230,6 @@
       </div>
 
       <main class="content">
-        <!-- Thẻ thông tin nhanh của máy -->
         <div class="device-summary-card">
           <div class="quick-status-row" id="device-view-status-row">
             <button type="button" class="q-status" data-dev-st="good">🟢 Đang dùng tốt</button>
@@ -221,13 +237,19 @@
             <button type="button" class="q-status" data-dev-st="replace">🔴 Cần thay thế</button>
           </div>
           <div id="device-view-meta" class="device-meta-lines"></div>
+
+          <!-- Voice Note ghi chú nhanh cho máy -->
+          <div class="voicenote-bar">
+            <button type="button" class="btn-voicenote full-width" id="btn-device-voicenote">🎙️ Ghi âm ghi chú nhanh máy này (AI tự điền chữ)</button>
+            <div id="device-voicenote-status" class="muted-text hidden" style="margin-top:6px;text-align:center;"></div>
+          </div>
         </div>
 
         <div id="photo-list" class="photo-list"></div>
         <div id="photo-empty" class="empty-state hidden">
           <div class="empty-icon">📷</div>
           <h3>Chưa có ảnh cho máy này</h3>
-          <p>Bấm <strong>📷 Chụp ảnh máy này</strong> để chụp nhiều góc (tổng thể, màn hình, tem máy...). Bạn có thể bấm <strong>✨ AI đọc tem</strong> trên ảnh bất kỳ để tự cập nhật tên thư mục máy.</p>
+          <p>Bấm <strong>📷 Chụp ảnh máy này</strong> để chụp nhiều góc (tổng thể, màn hình, tem máy...).</p>
         </div>
       </main>
     </section>
@@ -245,7 +267,7 @@
       <main class="content">
         <form id="form-settings" class="form-card">
           <h3>Tích hợp AI (Ghi âm, Đọc biển phòng & Đọc tem máy)</h3>
-          <p class="muted-text">Chỉ dùng 1 Gemini API Key duy nhất. Nếu bỏ trống, app vẫn chụp ảnh phân thư mục, gợi ý máy, nói thành chữ và xuất ZIP/Excel 100% offline.</p>
+          <p class="muted-text">Chỉ dùng 1 Gemini API Key duy nhất. Nếu bỏ trống, app vẫn chụp ảnh phân thư mục, ghi âm lọc ồn và xuất ZIP/Excel 100% offline.</p>
 
           <label>Gemini API Key
             <input type="password" id="set-api-key" placeholder="AIzaSy..." autocomplete="off" />
@@ -306,7 +328,7 @@
       </div>
     </div>
 
-    <!-- Modal: Thêm / Sửa phòng (Có AI chụp biển phòng) -->
+    <!-- Modal: Thêm / Sửa phòng -->
     <div id="modal-room" class="modal hidden">
       <div class="modal-box">
         <div class="modal-header">
@@ -335,7 +357,7 @@
       </div>
     </div>
 
-    <!-- Modal: Thêm / Sửa Thư mục Máy (Có AI chụp tem/model) -->
+    <!-- Modal: Thêm / Sửa Thư mục Máy -->
     <div id="modal-device" class="modal hidden">
       <div class="modal-box modal-tall">
         <div class="modal-header">
@@ -402,7 +424,7 @@
         <button type="button" class="btn-ai-full" id="btn-ai-scan-single">✨ AI đọc tem ảnh này & cập nhật tên thư mục máy</button>
 
         <form id="form-photo-detail">
-          <label>Ghi chú riêng cho ảnh này (VD: ảnh tem máy, ảnh đầu dò...)
+          <label>Ghi chú riêng cho ảnh này
             <div class="input-with-mic">
               <textarea id="photo-note" rows="2" placeholder="Ghi chú riêng góc chụp..."></textarea>
               <button type="button" class="mic-btn" id="btn-mic-photo-note">🎙️</button>
@@ -416,21 +438,44 @@
       </div>
     </div>
 
-    <!-- Modal: Ghi âm trực tiếp + Bookmark -->
+    <!-- Modal: Ghi âm trực tiếp (Nâng cấp v12: Lọc tiếng người + Auto-save + Pause + Dimmer) -->
     <div id="modal-recorder" class="modal hidden">
       <div class="modal-box modal-tall">
         <div class="modal-header">
-          <h3>Đang ghi âm hiện trường</h3>
+          <h3>Ghi âm lọc tiếng người</h3>
           <span id="wakelock-status" class="badge-live">● REC</span>
         </div>
         <div class="recorder-body">
-          <input type="text" id="rec-title" placeholder="Tiêu đề cuộc trao đổi (VD: Họp với Bệnh xá trưởng)" />
+          <div class="form-row" style="margin-bottom:8px;">
+            <input type="text" id="rec-title" placeholder="Tiêu đề cuộc trao đổi" style="margin-top:0;" />
+            <select id="rec-context" style="margin-top:0;">
+              <option value="Họp Lãnh đạo / Bệnh xá trưởng">Họp Lãnh đạo</option>
+              <option value="Trao đổi Khoa Xét nghiệm">Khoa Xét nghiệm</option>
+              <option value="Trao đổi CĐHA / Siêu âm">CĐHA / Siêu âm</option>
+              <option value="Trao đổi Khám bệnh / Cấp cứu">Khám / Cấp cứu</option>
+              <option value="Khảo sát chung">Khảo sát chung</option>
+            </select>
+          </div>
+
           <div class="rec-timer" id="rec-timer">00:00</div>
-          <p class="muted-text center-text">Giữ màn hình sáng trong lúc ghi âm trên trình duyệt iPhone.</p>
+
+          <!-- Thanh sóng âm trực quan -->
+          <div class="meter-wrap">
+            <div id="rec-meter-bar" class="meter-bar" style="width: 4%"></div>
+          </div>
+          <div class="rec-sub-row">
+            <span class="filter-pill">🔇 Đang lọc tạp âm (100Hz–3.8kHz)</span>
+            <span id="rec-autosave-text" class="muted-inline">Tự lưu mỗi 15s</span>
+          </div>
+
+          <div class="form-actions" style="margin: 10px 0;">
+            <button type="button" class="btn-secondary flex-1" id="btn-pause-record">⏸ Tạm dừng</button>
+            <button type="button" class="btn-dark flex-1" id="btn-dim-screen">🌙 Tối màn hình</button>
+          </div>
 
           <div class="bookmark-pad">
-            <p class="pad-label">Chạm nhanh để đánh dấu điểm nóng (Bookmark):</p>
-            <input type="text" id="rec-bm-note" placeholder="Ghi chú ngắn cho mốc sắp bấm..." />
+            <p class="pad-label">Đánh dấu điểm nóng lúc đang họp:</p>
+            <input type="text" id="rec-bm-note" placeholder="Ghi chú ngắn (không bắt buộc)..." />
             <div class="bm-buttons">
               <button type="button" class="bm-btn bm-buy" data-tag="Đề xuất mua">🛒 Đề xuất mua</button>
               <button type="button" class="bm-btn bm-state" data-tag="Hiện trạng">📋 Hiện trạng</button>
@@ -447,7 +492,21 @@
       </div>
     </div>
 
-    <!-- Modal: Chi tiết Ghi âm + Phát lại + AI -->
+    <!-- Lớp phủ Tối màn hình OLED khi ghi âm dài -->
+    <div id="dimmer-overlay" class="dimmer-overlay hidden">
+      <div class="dimmer-top">
+        <div class="dimmer-dot">● ĐANG GHI ÂM (LỌC TIẾNG NGƯỜI)</div>
+        <div id="dimmer-timer" class="dimmer-timer">00:00</div>
+        <div class="dimmer-hint">Giữ màn hình bật ở chế độ tối để iPhone không ngắt micro</div>
+      </div>
+      <div class="dimmer-actions">
+        <button type="button" class="dimmer-bm-btn" data-dim-tag="Đề xuất mua">🛒 Đánh dấu Đề xuất mua</button>
+        <button type="button" class="dimmer-bm-btn" data-dim-tag="Hiện trạng">📋 Đánh dấu Hiện trạng</button>
+        <button type="button" class="dimmer-wake-btn" id="btn-wake-screen">☀️ Bật sáng màn hình lại</button>
+      </div>
+    </div>
+
+    <!-- Modal: Chi tiết Ghi âm + Gỡ băng đầy đủ lời thoại AI -->
     <div id="modal-audio" class="modal hidden">
       <div class="modal-box modal-tall">
         <div class="modal-header">
@@ -455,23 +514,14 @@
           <button class="icon-btn close-modal">✕</button>
         </div>
 
-        <audio id="audio-player" controls playsinline class="full-width"></audio>
-
-        <div class="bookmark-pad compact">
-          <p class="pad-label">Thêm mốc tại thời điểm đang nghe:</p>
-          <input type="text" id="play-bm-note" placeholder="Ghi chú mốc..." />
-          <div class="bm-buttons">
-            <button type="button" class="bm-btn bm-buy" data-play-tag="Đề xuất mua">🛒 Đề xuất mua</button>
-            <button type="button" class="bm-btn bm-state" data-play-tag="Hiện trạng">📋 Hiện trạng</button>
-            <button type="button" class="bm-btn bm-infra" data-play-tag="Lưu ý hạ tầng">⚡ Hạ tầng</button>
-          </div>
-        </div>
+        <div id="audio-context-badge" class="pill-count" style="display:inline-block;margin-bottom:8px;">Khảo sát chung</div>
+        <audio id="audio-player" controls playsinline class="full-width" style="margin-bottom:8px;"></audio>
 
         <div id="audio-bm-list" class="bm-list"></div>
 
         <div class="ai-section">
           <div class="ai-header">
-            <h4>Phân tích & Gỡ băng AI</h4>
+            <h4>Gỡ băng đầy đủ & Tóm tắt AI</h4>
             <button type="button" class="btn-primary btn-small" id="btn-run-ai">✨ Phân tích Gemini AI</button>
           </div>
           <div id="ai-status" class="muted-text hidden"></div>
@@ -479,7 +529,8 @@
         </div>
 
         <div class="form-actions" style="margin-top: 12px;">
-          <button type="button" class="btn-danger full-width" id="btn-delete-audio">Xóa bản ghi âm này</button>
+          <button type="button" class="btn-secondary flex-1" id="btn-copy-transcript">📋 Copy lời thoại</button>
+          <button type="button" class="btn-danger" id="btn-delete-audio">Xóa bản ghi</button>
         </div>
       </div>
     </div>
@@ -492,12 +543,13 @@
           <button class="icon-btn close-modal">✕</button>
         </div>
         <p class="muted-text">
-          Gói <strong>.ZIP</strong> tự động tạo sẵn cây thư mục: <code>Khoa_Phong / Ten_May / anh.jpg</code>, kèm file ghi âm, bảng <strong>Excel 5 sheet</strong> và báo cáo <strong>Markdown</strong>.
+          Gói <strong>.ZIP</strong> tự động tạo sẵn cây thư mục tiếng Việt có dấu: <code>Khoa Phòng / Tên Máy / ảnh.jpg</code>, file ghi âm, bảng <strong>Excel 5 sheet</strong> và <strong>Báo cáo tổng hợp Markdown</strong>.
         </p>
         <div id="export-progress" class="progress-text hidden">Đang đóng gói dữ liệu...</div>
         <div class="export-actions">
           <button type="button" class="btn-primary full-width" id="btn-export-download">⬇️ Tải file .ZIP về iPhone</button>
           <button type="button" class="btn-secondary full-width" id="btn-export-share">📤 Chia sẻ ngay (AirDrop / Zalo / Tệp)</button>
+          <button type="button" class="btn-secondary full-width" id="btn-export-photos">🖼️ Lưu toàn bộ ảnh vào mục Ảnh iPhone</button>
         </div>
       </div>
     </div>
