@@ -266,15 +266,34 @@
 
       <main class="content">
         <form id="form-settings" class="form-card">
-          <h3>Tích hợp AI (Ghi âm, Đọc biển phòng & Đọc tem máy)</h3>
-          <p class="muted-text">Chỉ dùng 1 Gemini API Key duy nhất. Nếu bỏ trống, app vẫn chụp ảnh phân thư mục, ghi âm lọc ồn và xuất ZIP/Excel 100% offline.</p>
+          <h3>Chia tải API (Tiết kiệm hạn mức)</h3>
+          <p class="muted-text">
+            <strong>Gemini</strong> dùng đọc ảnh tem máy & biển phòng. <strong>Groq</strong> dùng gỡ băng ghi âm & lập báo cáo siêu tốc. Nếu chỉ nhập 1 trong 2 Key, app tự động chạy dự phòng.
+          </p>
 
-          <label>Gemini API Key
+          <label>1. Gemini API Key (Đọc ảnh / Dự phòng)
             <input type="password" id="set-api-key" placeholder="AIzaSy..." autocomplete="off" />
           </label>
           <label>Mô hình Gemini
             <input type="text" id="set-model" value="gemini-2.5-flash" />
           </label>
+
+          <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+
+          <label>2. Groq API Key (Gỡ băng ghi âm & Báo cáo)
+            <input type="password" id="set-groq-key" placeholder="gsk_..." autocomplete="off" />
+          </label>
+          <div class="form-row">
+            <label>Model gỡ băng (Audio)
+              <input type="text" id="set-groq-whisper" value="whisper-large-v3-turbo" />
+            </label>
+            <label>Model tổng hợp (Text)
+              <input type="text" id="set-groq-text" value="openai/gpt-oss-120b" />
+            </label>
+          </div>
+
+          <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;" />
+
           <label>Từ điển ngữ cảnh thiết bị y tế
             <textarea id="set-vocab" rows="5"></textarea>
           </label>
