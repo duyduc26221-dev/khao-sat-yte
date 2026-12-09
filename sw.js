@@ -1,4 +1,4 @@
-const CACHE_NAME = 'med-survey-pwa-v12';
+const CACHE_NAME = 'med-survey-pwa-v13';
 const ASSETS = [
   './',
   './index.html',
@@ -27,7 +27,10 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
-  if (event.request.url.includes('generativelanguage.googleapis.com')) return;
+  if (
+    event.request.url.includes('generativelanguage.googleapis.com') ||
+    event.request.url.includes('api.groq.com')
+  ) return;
 
   event.respondWith(
     caches.match(event.request).then((cached) => {
