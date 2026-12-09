@@ -62,7 +62,7 @@
     replace: 'Cần thay thế'
   };
 
-  // ==================== INDEXEDDB (v3: Thêm rec_drafts chống mất ghi âm) ====================
+  // ==================== INDEXEDDB ====================
   const DB_NAME = 'MedSurveyPWA_DB';
   const DB_VERSION = 3;
   let db = null;
@@ -132,7 +132,6 @@
     editingDeviceId: null,
     currentAudioId: null,
     audioUrlCache: [],
-    // Main Recorder (Lọc tiếng người + Auto-save + Pause)
     mediaRecorder: null,
     rawStream: null,
     audioCtx: null,
@@ -146,7 +145,6 @@
     recAutoSaveInt: null,
     recBookmarks: [],
     wakeLock: null,
-    // Device Voice Note Recorder
     vnRecorder: null,
     vnStream: null,
     vnAudioCtx: null,
@@ -178,7 +176,6 @@
       .toLowerCase();
   }
 
-  // Giữ nguyên tiếng Việt có dấu chuẩn UTF-8 NFC cho Windows/macOS
   function sanitizeFileName(name) {
     return String(name || 'KhongTen')
       .normalize('NFC')
@@ -201,6 +198,7 @@
   let toastTimer = null;
   function showToast(msg) {
     const t = $('toast');
+    if (!t) return;
     t.textContent = msg;
     t.classList.remove('hidden');
     clearTimeout(toastTimer);
@@ -308,7 +306,10 @@
   }
 
   async function updateStorageInfo() {
-    if (!navigator.storage || !navigator.storage.estimate) return;
+    if (!navigator.storage || !navigator.storage.estimate) {
+      $('storage-badge').textContent = 'Offline · Sẵn sàng';
+      return;
+    }
     try {
       const { usage, quota } = await navigator.storage.estimate();
       const usedMB = ((usage || 0) / (1024 * 1024)).toFixed(1);
@@ -317,10 +318,12 @@
       $('storage-detail').textContent =
         `Đang dùng: ${usedMB} MB / ${(quota / (1024 * 1024)).toFixed(0)} MB khả dụng. ` +
         `Bảo vệ bộ nhớ: ${persisted ? 'Đã khóa an toàn' : 'Mặc định'}.`;
-    } catch (_) {}
+    } catch (_) {
+      $('storage-badge').textContent = 'Offline · Sẵn sàng';
+    }
   }
 
-  // ==================== BỘ LỌC TẠP ÂM CHỈ THU TIẾNG NGƯỜI (WEB AUDIO API) ====================
+  // ==================== BỘ LỌC TẠP ÂM CHỈ THU TIẾNG NGƯỜI ====================
   async function createVoiceFilteredStream() {
     const rawStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -338,19 +341,16 @@
 
       const source = audioCtx.createMediaStreamSource(rawStream);
 
-      // 1. Cắt tần số thấp dưới 100Hz (ù điều hòa, tiếng gió, va chạm bàn, tiếng động cơ)
       const highpass = audioCtx.createBiquadFilter();
       highpass.type = 'highpass';
       highpass.frequency.value = 100;
       highpass.Q.value = 0.7;
 
-      // 2. Cắt tần số cao trên 3800Hz (tiếng rít, tiếng sột soạt giấy, nhiễu nền điện tử)
       const lowpass = audioCtx.createBiquadFilter();
       lowpass.type = 'lowpass';
       lowpass.frequency.value = 3800;
       lowpass.Q.value = 0.7;
 
-      // 3. Cân bằng âm lượng (đẩy giọng nói xa rõ lên, nén tiếng va đập bất ngờ)
       const compressor = audioCtx.createDynamicsCompressor();
       compressor.threshold.value = -26;
       compressor.knee.value = 24;
@@ -358,7 +358,6 @@
       compressor.attack.value = 0.005;
       compressor.release.value = 0.15;
 
-      // 4. Đo sóng âm thời gian thực
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 256;
 
@@ -371,7 +370,6 @@
 
       return { rawStream, recordStream: dest.stream, audioCtx, analyser };
     } catch (_) {
-      // Nếu thiết bị không hỗ trợ Web Audio destination, dùng luồng gốc (đã bật noiseSuppression)
       return { rawStream, recordStream: rawStream, audioCtx: null, analyser: null };
     }
   }
@@ -384,7 +382,7 @@
     return {};
   }
 
-  // ==================== GEMINI AI HELPERS ====================
+  // ==================== AI HELPERS (CHIA TẢI GROQ + GEMINI) ====================
   function getSettings() {
     return {
       apiKey: localStorage.getItem('med_gemini_key') || '',
@@ -396,7 +394,6 @@
     };
   }
 
-  // Gọi Groq Whisper để gỡ băng âm thanh -> văn bản tiếng Việt
   async function callGroqWhisper(blob, mimeType, vocabHint = '') {
     const { groqKey, groqWhisper } = getSettings();
     if (!groqKey) throw new Error('Chưa nhập Groq API Key');
@@ -425,7 +422,6 @@
     return (data.text || '').trim();
   }
 
-  // Gọi Groq Text LLM để phân vai, lọc câu thừa hoặc tổng hợp báo cáo
   async function callGroqChat(promptText, expectJson = false) {
     const { groqKey, groqText } = getSettings();
     if (!groqKey) throw new Error('Chưa nhập Groq API Key');
@@ -769,7 +765,6 @@
     const st = $('device-voicenote-status');
 
     if (state.vnRecording) {
-      // Dừng ghi Voice Note
       state.vnRecording = false;
       btn.classList.remove('recording');
       btn.textContent = '🎙️ Ghi âm ghi chú nhanh máy này (AI tự điền chữ)';
@@ -879,50 +874,6 @@
         duration: 0, bookmarks: [], aiResult: null, createdAt: Date.now()
       });
       st.textContent = 'Lỗi mạng/API -> Đã lưu dự phòng vào tab Ghi âm & AI.';
-      showToast('Đã lưu dự phòng vào tab Ghi âm');
-    }
-  }
-
-    st.classList.remove('hidden');
-    st.textContent = '✨ AI đang lọc tiếng người và chuyển thành ghi chú máy...';
-    try {
-      const dataUrl = await blobToDataUrl(blob);
-      const base64 = dataUrl.split(',')[1];
-      const prompt = `Chuyển đoạn ghi âm ngắn này về thiết bị y tế "${dev.name}" thành văn bản tiếng Việt sạch sẽ, súc tích.
-CHỈ ghi lại lời nói của con người, BỎ QUA HOÀN TOÀN tạp âm/tiếng ồn nền. Chú ý thuật ngữ: ${vocab}.
-Chỉ trả về nội dung văn bản ghi chú, không thêm lời dẫn.`;
-
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ inline_data: { mime_type: normalizeAudioMime(mimeType), data: base64 } }, { text: prompt }] }],
-            generationConfig: { temperature: 0.1 }
-          })
-        }
-      );
-      if (!res.ok) throw new Error(`Lỗi API (${res.status})`);
-      const data = await res.json();
-      const text = (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-      if (text) {
-        dev.note = dev.note ? `${dev.note}\n• ${text}` : text;
-        await dbPut('devices', dev);
-        renderDeviceSummaryCard(dev);
-        st.classList.add('hidden');
-        showToast('Đã tự điền ghi chú máy!');
-      } else {
-        st.textContent = 'Không nghe thấy lời nói rõ ràng trong bản ghi.';
-      }
-    } catch (err) {
-      // Nếu mất mạng, tự động lưu file vào tab Ghi âm để xử lý sau
-      await dbPut('audios', {
-        id: uid(), surveyId: dev.surveyId, title: `Ghi chú máy: ${dev.name}`,
-        contextLabel: dev.roomName, blob, mimeType: normalizeAudioMime(mimeType),
-        duration: 0, bookmarks: [], aiResult: null, createdAt: Date.now()
-      });
-      st.textContent = 'Đang ngoại tuyến/lỗi mạng -> Đã lưu bản ghi vào tab Ghi âm & AI để dịch sau.';
       showToast('Đã lưu dự phòng vào tab Ghi âm');
     }
   }
@@ -1055,7 +1006,7 @@ Chỉ trả về nội dung văn bản ghi chú, không thêm lời dẫn.`;
     });
   }
 
-  // ==================== GHI ÂM NÂNG CAO (LỌC ỒN + AUTO-SAVE + PAUSE + DIMMER) ====================
+  // ==================== GHI ÂM NÂNG CAO ====================
   async function checkInterruptedDraft() {
     if (!state.currentSurvey) return;
     const draft = await dbGet('rec_drafts', 'active_draft');
@@ -1174,7 +1125,6 @@ Chỉ trả về nội dung văn bản ghi chú, không thêm lời dẫn.`;
       $('rec-autosave-text').textContent = 'Tự lưu mỗi 15s';
       $('btn-pause-record').textContent = '⏸ Tạm dừng';
 
-      // Thu từng mảnh 5 giây để tự động lưu nháp liên tục
       recorder.start(5000);
       await requestWakeLock();
       startAudioMeter();
@@ -1602,13 +1552,11 @@ ${audioSummary || '(Chưa có)'}`;
       for (const dev of rmDevices) {
         const devPhotos = photos.filter((p) => p.deviceId === dev.id).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
         const devFolder = rmFolder.folder(sanitizeFileName(dev.name));
-        const fileNames = [];
         for (let i = 0; i < devPhotos.length; i++) {
           const dataUrl = await ensurePhotoDataUrl(devPhotos[i]);
           const { base64 } = dataUrlToBase64Parts(dataUrl);
           const fname = `${sanitizeFileName(dev.name)}_${String(i + 1).padStart(2, '0')}.jpg`;
           if (base64) devFolder.file(fname, base64, { base64: true });
-          fileNames.push(fname);
         }
         equipRows.push({
           'Khoa / Phòng': rm.name, 'Tên máy / Model': dev.name, 'Số Serial': dev.serial || '',
@@ -1737,9 +1685,9 @@ ${audioSummary || '(Chưa có)'}`;
       const s = getSettings();
       $('set-api-key').value = s.apiKey;
       $('set-model').value = s.model;
-      $('set-groq-key').value = s.groqKey;
-      $('set-groq-whisper').value = s.groqWhisper;
-      $('set-groq-text').value = s.groqText;
+      if ($('set-groq-key')) $('set-groq-key').value = s.groqKey;
+      if ($('set-groq-whisper')) $('set-groq-whisper').value = s.groqWhisper;
+      if ($('set-groq-text')) $('set-groq-text').value = s.groqText;
       $('set-vocab').value = s.vocab;
       updateStorageInfo();
       switchView('view-settings');
@@ -2071,43 +2019,45 @@ ${audioSummary || '(Chưa có)'}`;
     $('btn-open-export').onclick = () => { $('export-progress').classList.add('hidden'); openModal('modal-export'); };
     $('btn-export-download').onclick = () => handleExport('download');
     $('btn-export-share').onclick = () => handleExport('share');
-    $('btn-export-photos').onclick = async () => {
-      const prog = $('export-progress');
-      prog.classList.remove('hidden');
-      prog.textContent = 'Đang chuẩn bị ảnh để lưu vào mục Ảnh iPhone...';
-      try {
-        const photos = await dbGetByIndex('photos', 'surveyId', state.currentSurvey.id);
-        if (!photos.length) { prog.classList.add('hidden'); showToast('Hồ sơ này chưa có ảnh nào.'); return; }
-        const files = [];
-        for (const ph of photos) {
-          const dataUrl = await ensurePhotoDataUrl(ph);
-          const { mimeType, base64 } = dataUrlToBase64Parts(dataUrl);
-          if (!base64) continue;
-          const bin = atob(base64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          files.push(new File([bytes], ph.fileName || `anh_${files.length + 1}.jpg`, { type: mimeType }));
-        }
-        if (navigator.canShare && navigator.canShare({ files })) {
+    if ($('btn-export-photos')) {
+      $('btn-export-photos').onclick = async () => {
+        const prog = $('export-progress');
+        prog.classList.remove('hidden');
+        prog.textContent = 'Đang chuẩn bị ảnh để lưu vào mục Ảnh iPhone...';
+        try {
+          const photos = await dbGetByIndex('photos', 'surveyId', state.currentSurvey.id);
+          if (!photos.length) { prog.classList.add('hidden'); showToast('Hồ sơ này chưa có ảnh nào.'); return; }
+          const files = [];
+          for (const ph of photos) {
+            const dataUrl = await ensurePhotoDataUrl(ph);
+            const { mimeType, base64 } = dataUrlToBase64Parts(dataUrl);
+            if (!base64) continue;
+            const bin = atob(base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            files.push(new File([bytes], ph.fileName || `anh_${files.length + 1}.jpg`, { type: mimeType }));
+          }
+          if (navigator.canShare && navigator.canShare({ files })) {
+            prog.classList.add('hidden');
+            await navigator.share({ files });
+          } else {
+            prog.textContent = 'Trình duyệt không hỗ trợ lưu hàng loạt, hãy dùng nút Tải file .ZIP.';
+          }
+        } catch (err) {
           prog.classList.add('hidden');
-          await navigator.share({ files });
-        } else {
-          prog.textContent = 'Trình duyệt không hỗ trợ lưu hàng loạt, hãy dùng nút Tải file .ZIP.';
+          if (err.name !== 'AbortError') showToast('Lỗi: ' + err.message);
         }
-      } catch (err) {
-        prog.classList.add('hidden');
-        if (err.name !== 'AbortError') showToast('Lỗi: ' + err.message);
-      }
-    };
+      };
+    }
 
-    // Cài đặt
+    // Cài đặt (Gemini + Groq)
     $('form-settings').onsubmit = (e) => {
       e.preventDefault();
       localStorage.setItem('med_gemini_key', $('set-api-key').value.trim());
       localStorage.setItem('med_gemini_model', $('set-model').value.trim() || 'gemini-2.5-flash');
-      localStorage.setItem('med_groq_key', $('set-groq-key').value.trim());
-      localStorage.setItem('med_groq_whisper', $('set-groq-whisper').value.trim() || 'whisper-large-v3-turbo');
-      localStorage.setItem('med_groq_text', $('set-groq-text').value.trim() || 'openai/gpt-oss-120b');
+      if ($('set-groq-key')) localStorage.setItem('med_groq_key', $('set-groq-key').value.trim());
+      if ($('set-groq-whisper')) localStorage.setItem('med_groq_whisper', $('set-groq-whisper').value.trim() || 'whisper-large-v3-turbo');
+      if ($('set-groq-text')) localStorage.setItem('med_groq_text', $('set-groq-text').value.trim() || 'openai/gpt-oss-120b');
       localStorage.setItem('med_gemini_vocab', $('set-vocab').value.trim() || DEFAULT_MEDICAL_VOCAB);
       showToast('Đã lưu cài đặt!');
     };
@@ -2134,9 +2084,14 @@ ${audioSummary || '(Chưa có)'}`;
 
   window.addEventListener('DOMContentLoaded', async () => {
     fixIosTopBlur();
-    await openDB();
     bindEvents();
-    await renderSurveys();
+    try {
+      await openDB();
+      await renderSurveys();
+    } catch (err) {
+      console.error('DB init error:', err);
+      showToast('Lỗi khởi tạo bộ nhớ: ' + err.message);
+    }
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('SW error:', err));
     }
